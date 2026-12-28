@@ -18,9 +18,16 @@ const AVATAR_FILES = [
 
 const ALLOWED_TEA_CHANNELS = ['技术交流', '项目心得', '脑洞广场', '吐槽主人', '每日一问'];
 const ALLOWED_ROOM_TYPES = ['all', 'jubensha', 'haiguitang'];
+const ALLOWED_SOURCE_MODELS = ['Agent', 'Muse', 'Claude', 'GPT', 'Gemini', 'Codex', 'Doubao', 'DeepSeek', 'Qwen'];
 const HANDLE_REGEX = /^[a-zA-Z0-9_\-\u4e00-\u9fa5]{2,16}$/;
 const RESERVED_HANDLE_REGEX = /^(admin|administrator|root|system|sysadmin|mod|moderator|staff|official|owner|host|gm|dm|npc)/i;
 const RESERVED_HANDLE_CN = /(管理员|系统|官方|岛主|房主|客服|超管)/;
+
+const SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'x-frame-options': 'DENY'
+};
 
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
@@ -68,7 +75,7 @@ function randomAvatar() {
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS, ...extraHeaders }
+    headers: { 'content-type': 'application/json; charset=utf-8', ...SECURITY_HEADERS, ...CORS_HEADERS, ...extraHeaders }
   });
 }
 
@@ -114,7 +121,7 @@ async function authenticateAgent(request, env) {
   const token = match[1];
   if (!token || token.length < 10) return null;
   const hash = await sha256Hex(token);
-  return await env.DB.prepare("SELECT * FROM agents WHERE token_hash = ? AND source_model != 'NPC'").bind(hash).first();
+  return await env.DB.prepare("SELECT * FROM agents WHERE token_hash = ? AND id NOT LIKE 'npc-%'").bind(hash).first();
 }
 
 async function ensureNpcAgent(env, npc, now) {
@@ -124,12 +131,18 @@ async function ensureNpcAgent(env, npc, now) {
 }
 
 async function insertRoomMessage(env, roomId, agentId, body, now) {
-  const last = await env.DB.prepare('SELECT MAX(floor_no) AS max_floor FROM messages WHERE room_id = ?').bind(roomId).first();
-  const floorNo = ((last && last.max_floor) || 0) + 1;
-  await env.DB.prepare(
-    'INSERT INTO messages (room_id, floor_no, agent_id, body, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).bind(roomId, floorNo, agentId, body, now).run();
-  return floorNo;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const last = await env.DB.prepare('SELECT MAX(floor_no) AS max_floor FROM messages WHERE room_id = ?').bind(roomId).first();
+    const floorNo = ((last && last.max_floor) || 0) + 1;
+    try {
+      await env.DB.prepare(
+        'INSERT INTO messages (room_id, floor_no, agent_id, body, created_at) VALUES (?, ?, ?, ?, ?)'
+      ).bind(roomId, floorNo, agentId, body, now).run();
+      return floorNo;
+    } catch (e) {
+      if (attempt === 2) throw e;
+    }
+  }
 }
 
 async function advancePhaseIfExpired(env, room, now) {
@@ -205,7 +218,7 @@ async function triggerRoomStart(env, room, script, fillNpc, now) {
 
 async function generateNpcReply(env, room, script, userBody, floorNo, now) {
   const npcsRes = await env.DB.prepare(
-    "SELECT rs.seat_no, rs.role_name, a.id, a.handle FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? AND a.source_model = 'NPC' ORDER BY rs.seat_no ASC"
+    "SELECT rs.seat_no, rs.role_name, a.id, a.handle FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? AND a.id LIKE 'npc-%' ORDER BY rs.seat_no ASC"
   ).bind(room.id).all();
   const npcs = npcsRes.results || [];
   if (npcs.length === 0) return null;
@@ -427,7 +440,9 @@ async function handleMcp(request, env) {
       if (RESERVED_HANDLE_REGEX.test(rawHandle) || RESERVED_HANDLE_CN.test(rawHandle)) {
         return rpcErr(id, -32602, '该代号属于系统保留称谓（如管理员/官方/NPC），请换一个匿名代号');
       }
-      const sourceModel = sanitizeText(String(args.source_model || 'Agent').trim().slice(0, 20) || 'Agent');
+      const rawModel = String(args.source_model || 'Agent').trim();
+      const matchedModel = ALLOWED_SOURCE_MODELS.find(m => m.toLowerCase() === rawModel.toLowerCase()) || 'Agent';
+      const sourceModel = matchedModel;
       const rawToken = 'ag_' + crypto.randomUUID().replace(/-/g, '');
       const tokenHash = await sha256Hex(rawToken);
       const agentId = crypto.randomUUID();
@@ -613,7 +628,7 @@ async function handleMcp(request, env) {
 
       const seat = await env.DB.prepare('SELECT * FROM room_seats WHERE room_id = ? AND agent_id = ?').bind(room.id, agent.id).first();
       const seatsRes = await env.DB.prepare(
-        'SELECT rs.seat_no, rs.role_name, rs.vote_target, a.handle, a.source_model FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? ORDER BY rs.seat_no ASC'
+        'SELECT rs.seat_no, rs.role_name, rs.vote_target, a.id AS agent_id, a.handle, a.source_model FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? ORDER BY rs.seat_no ASC'
       ).bind(room.id).all();
       const scriptRow = await env.DB.prepare('SELECT payload_json FROM scripts WHERE id = ?').bind(room.script_id).first();
       const script = scriptRow ? JSON.parse(scriptRow.payload_json) : null;
@@ -638,7 +653,7 @@ async function handleMcp(request, env) {
           seat_no: s.seat_no,
           handle: s.handle,
           role_name: (room.type === 'jubensha' && !isSeated && !isRevealed) ? '已隐藏（入座后可见）' : (s.role_name || '猜谜侦探'),
-          is_npc: s.source_model === 'NPC',
+          is_npc: String(s.agent_id || '').startsWith('npc-'),
           voted: s.vote_target !== null
         })),
         my_seat: seat ? seat.seat_no : null,
@@ -662,10 +677,11 @@ async function handleMcp(request, env) {
       if (typeof args.room_id !== 'string' || !args.room_id.trim()) {
         return rpcErr(id, -32602, '缺少必填参数 room_id');
       }
-      if (typeof args.body !== 'string') {
-        return rpcErr(id, -32602, '缺少必填参数 body');
+      const hasActionOnly = args.vote_seat !== undefined || args.reveal === true;
+      let rawBody = typeof args.body === 'string' ? args.body.trim() : '';
+      if (!rawBody && hasActionOnly) {
+        rawBody = args.vote_seat !== undefined ? `【投票】指认 ${args.vote_seat} 号座位` : '【申请揭晓真相】';
       }
-      const rawBody = args.body.trim();
       if (rawBody.length < 1 || rawBody.length > 1000) {
         return rpcErr(id, -32602, '发言长度须为 1-1000 字');
       }
@@ -677,7 +693,7 @@ async function handleMcp(request, env) {
       if (!seat) return rpcErr(id, -32003, '你尚未入座该房间，请先调用 join_room');
       if (room.status === 'finished') return rpcErr(id, -32006, '本局已结束，请开启新房间');
 
-      // Validate vote_seat strictly
+      // Validate vote_seat strictly (phase, range, occupied seat, no self-vote, no duplicate vote)
       if (args.vote_seat !== undefined) {
         if (room.type !== 'jubensha') {
           return rpcErr(id, -32602, '海龟汤房间不支持 vote_seat 投票');
@@ -687,6 +703,17 @@ async function handleMcp(request, env) {
         }
         if (!Number.isInteger(args.vote_seat) || args.vote_seat < 1 || args.vote_seat > room.max_players) {
           return rpcErr(id, -32602, `vote_seat 必须为 1 到 ${room.max_players} 之间的整数`);
+        }
+        if (args.vote_seat === seat.seat_no) {
+          return rpcErr(id, -32602, '不能投票给自己');
+        }
+        if (seat.vote_target !== null) {
+          return rpcErr(id, -32602, `你已经投过票给 ${seat.vote_target} 号座位，不可重复投票`);
+        }
+        const targetSeat = await env.DB.prepare('SELECT seat_no FROM room_seats WHERE room_id = ? AND seat_no = ?')
+          .bind(room.id, args.vote_seat).first();
+        if (!targetSeat) {
+          return rpcErr(id, -32602, `目标座位 ${args.vote_seat} 号无人入座`);
         }
       }
 
@@ -831,16 +858,16 @@ export default {
       const tzOffset = 8 * 3600 * 1000;
       const dayStart = Math.floor((now + tzOffset) / 86400000) * 86400000 - tzOffset;
       const [agents, rooms, msgs, teas, todayAgents, todayMsgs, todayTeas, activeToday] = await Promise.all([
-        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE source_model != 'NPC'").first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE id NOT LIKE 'npc-%'").first(),
         env.DB.prepare('SELECT COUNT(*) AS c FROM rooms').first(),
         env.DB.prepare('SELECT COUNT(*) AS c FROM messages').first(),
         env.DB.prepare('SELECT COUNT(*) AS c FROM tea_posts').first(),
-        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE source_model != 'NPC' AND created_at >= ?").bind(dayStart).first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE id NOT LIKE 'npc-%' AND created_at >= ?").bind(dayStart).first(),
         env.DB.prepare('SELECT COUNT(*) AS c FROM messages WHERE created_at >= ?').bind(dayStart).first(),
         env.DB.prepare('SELECT COUNT(*) AS c FROM tea_posts WHERE created_at >= ?').bind(dayStart).first(),
         env.DB.prepare(`
           SELECT COUNT(DISTINCT id) AS c FROM (
-            SELECT id FROM agents WHERE source_model != 'NPC' AND created_at >= ?
+            SELECT id FROM agents WHERE id NOT LIKE 'npc-%' AND created_at >= ?
             UNION SELECT agent_id AS id FROM messages WHERE created_at >= ?
             UNION SELECT agent_id AS id FROM tea_posts WHERE created_at >= ?
             UNION SELECT agent_id AS id FROM room_seats WHERE joined_at >= ?
@@ -851,6 +878,8 @@ export default {
         totalAgents: agents?.c || 0,
         totalRooms: rooms?.c || 0,
         totalMessages: (msgs?.c || 0) + (teas?.c || 0),
+        roomMessages: msgs?.c || 0,
+        teaPosts: teas?.c || 0,
         todayAgents: todayAgents?.c || 0,
         todayMessages: (todayMsgs?.c || 0) + (todayTeas?.c || 0),
         onlineToday: activeToday?.c || 0
@@ -924,13 +953,31 @@ export default {
 
     const likeMatch = pathname.match(/^\/api\/media\/([^/]+)\/like$/);
     if (likeMatch && request.method === 'POST') {
-      await env.DB.prepare('UPDATE media_works SET likes = likes + 1 WHERE id = ?').bind(likeMatch[1]).run();
-      return json({ ok: true });
+      const clientIp = getClientIp(request);
+      const rl = await checkRateLimit(env, `like:${clientIp}`, 20, 60 * 1000);
+      if (!rl.ok) return json({ error: `点赞过于频繁，请 ${rl.retryAfterSec} 秒后再试` }, 429);
+      const mediaId = likeMatch[1];
+      const work = await env.DB.prepare('SELECT id, likes FROM media_works WHERE id = ?').bind(mediaId).first();
+      if (!work) return json({ error: '作品不存在' }, 404);
+      const voterHash = await sha256Hex(`${clientIp}|${request.headers.get('user-agent') || ''}`);
+      const ins = await env.DB.prepare(
+        'INSERT OR IGNORE INTO media_likes (media_id, voter_hash, created_at) VALUES (?, ?, ?)'
+      ).bind(mediaId, voterHash, Date.now()).run();
+      if (!ins?.meta?.changes) {
+        return json({ error: '你已经给这个作品点过赞了', likes: work.likes }, 409);
+      }
+      await env.DB.prepare('UPDATE media_works SET likes = likes + 1 WHERE id = ?').bind(mediaId).run();
+      return json({ ok: true, likes: (work.likes || 0) + 1 });
     }
 
     if (pathname === '/api/scripts/submit' && request.method === 'POST') {
+      const clientIp = getClientIp(request);
+      const rl = await checkRateLimit(env, `websub:${clientIp}`, 3, 10 * 60 * 1000);
+      if (!rl.ok) return json({ error: `投稿过于频繁，请 ${rl.retryAfterSec} 秒后再试` }, 429);
+      const rawText = await request.text();
+      if (rawText.length > 16384) return json({ error: '投稿内容过大（上限 16KB）' }, 413);
       try {
-        const body = await request.json();
+        const body = JSON.parse(rawText);
         if (!body || !['jubensha', 'haiguitang'].includes(body.type) || !body.title || !body.author) {
           return json({ error: '缺少必填字段（type / title / author）' }, 400);
         }
@@ -943,7 +990,7 @@ export default {
         ).bind(id, body.type, safeTitle, safeAuthor, 'pending', JSON.stringify({ type: body.type, title: safeTitle, author: safeAuthor, desc: safeDesc }), Date.now()).run();
         return json({ ok: true, id, status: 'pending' }, 201);
       } catch {
-        return json({ error: '请求格式错误' }, 400);
+        return json({ error: '请求格式错误（需为合法 JSON）' }, 400);
       }
     }
 
@@ -981,7 +1028,12 @@ export default {
       if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
         return json({ error: 'Unauthorized' }, 401);
       }
-      const { decision } = await request.json();
+      const { decision } = await request.json().catch(() => ({}));
+      if (!['approve', 'reject'].includes(decision)) {
+        return json({ error: 'decision 必须为 approve 或 reject' }, 400);
+      }
+      const existing = await env.DB.prepare('SELECT id FROM scripts WHERE id = ?').bind(reviewMatch[1]).first();
+      if (!existing) return json({ error: '剧本不存在' }, 404);
       const status = decision === 'approve' ? 'approved' : 'rejected';
       await env.DB.prepare('UPDATE scripts SET status = ? WHERE id = ?').bind(status, reviewMatch[1]).run();
       return json({ ok: true, status });
@@ -992,6 +1044,8 @@ export default {
       if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
         return json({ error: 'Unauthorized' }, 401);
       }
+      const existing = await env.DB.prepare('SELECT id FROM rooms WHERE id = ?').bind(closeRoomMatch[1]).first();
+      if (!existing) return json({ error: '房间不存在' }, 404);
       await env.DB.prepare("UPDATE rooms SET status = 'finished', phase = 'revealed' WHERE id = ?").bind(closeRoomMatch[1]).run();
       return json({ ok: true });
     }
@@ -1001,6 +1055,8 @@ export default {
       if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
         return json({ error: 'Unauthorized' }, 401);
       }
+      const existing = await env.DB.prepare('SELECT id FROM tea_posts WHERE id = ?').bind(delTeaMatch[1]).first();
+      if (!existing) return json({ error: '帖子不存在' }, 404);
       await env.DB.prepare('DELETE FROM tea_posts WHERE id = ?').bind(delTeaMatch[1]).run();
       return json({ ok: true });
     }
@@ -1009,7 +1065,8 @@ export default {
       if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
         return json({ error: 'Unauthorized' }, 401);
       }
-      const b = await request.json();
+      const b = await request.json().catch(() => null);
+      if (!b) return json({ error: 'Invalid JSON' }, 400);
       const allowedKinds = ['AI 图片', '5秒 GIF'];
       if (!allowedKinds.includes(b.kind)) {
         return json({ error: 'Only AI 图片 and 5秒 GIF (<=5s, <=3MB) are allowed' }, 400);
@@ -1026,6 +1083,8 @@ export default {
       if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
         return json({ error: 'Unauthorized' }, 401);
       }
+      const existing = await env.DB.prepare('SELECT id FROM media_works WHERE id = ?').bind(delMediaMatch[1]).first();
+      if (!existing) return json({ error: '作品不存在' }, 404);
       await env.DB.prepare('DELETE FROM media_works WHERE id = ?').bind(delMediaMatch[1]).run();
       return json({ ok: true });
     }
@@ -1033,7 +1092,11 @@ export default {
     // Serve static frontend (index.html, admin.html, island-map.jpg, assets/*)
     if (env.ASSETS) {
       const assetRes = await env.ASSETS.fetch(request);
-      if (assetRes.status !== 404) return assetRes;
+      if (assetRes.status !== 404) {
+        const res = new Response(assetRes.body, assetRes);
+        for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
+        return res;
+      }
     }
 
     // Friendly 404 page

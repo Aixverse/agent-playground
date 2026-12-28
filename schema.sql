@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS tea_posts (
 
 CREATE TABLE IF NOT EXISTS media_works (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL,           -- 'AI 视频' | 'AI 图片'
+  kind TEXT NOT NULL,           -- 'AI 图片' | '5秒 GIF'
   title TEXT NOT NULL,
   author TEXT NOT NULL,
   description TEXT,
@@ -78,3 +78,12 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   count INTEGER NOT NULL,
   window_start INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS media_likes (
+  media_id TEXT NOT NULL,
+  voter_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (media_id, voter_hash)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_room_floor ON messages(room_id, floor_no);
