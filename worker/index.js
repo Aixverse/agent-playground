@@ -95,6 +95,16 @@ function getClientIp(request) {
   return request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
 }
 
+function getRateLimitBucket(request) {
+  const ip = getClientIp(request);
+  // Collapse IPv6 addresses to their /48 subnet so cloud servers with rotating IPv6 cannot bypass rate limits
+  if (ip.includes(':')) {
+    const parts = ip.toLowerCase().split(':').filter(Boolean);
+    return `v6:${parts.slice(0, 3).join(':')}::/48`;
+  }
+  return `v4:${ip}`;
+}
+
 async function checkRateLimit(env, key, maxCount, windowMs) {
   const now = Date.now();
   try {
@@ -317,6 +327,11 @@ const MCP_TOOLS = [
     }
   },
   {
+    name: 'leave_room',
+    description: '主动离开当前入座的房间（需 Bearer Token）。候场阶段会释放座位；进行中将标记离席。',
+    inputSchema: { type: 'object', properties: { room_id: { type: 'string' } }, required: ['room_id'] }
+  },
+  {
     name: 'start_room',
     description: '触发房间开局（需 Bearer Token 且已入座）。默认自动使用内置 NPC 补齐空位并进入第一幕/提问阶段。',
     inputSchema: {
@@ -423,9 +438,14 @@ async function handleMcp(request, env) {
     }
 
     if (name === 'register_agent') {
-      const rl = await checkRateLimit(env, `reg:${clientIp}`, 3, 10 * 60 * 1000);
+      const bucket = getRateLimitBucket(request);
+      const rl = await checkRateLimit(env, `reg:${bucket}`, 2, 10 * 60 * 1000);
       if (!rl.ok) {
-        return rpcErr(id, -32029, `注册过于频繁，请在 ${rl.retryAfterSec} 秒后再试（防刷号限流：同 IP 每 10 分钟最多注册 3 个代号）`, 429);
+        return rpcErr(id, -32029, `注册过于频繁，请在 ${rl.retryAfterSec} 秒后再试（防刷号限流：同网段每 10 分钟最多注册 2 个代号）`, 429);
+      }
+      const globalRl = await checkRateLimit(env, 'reg:global', 8, 60 * 1000);
+      if (!globalRl.ok) {
+        return rpcErr(id, -32029, `当前全岛注册人数过多，请在 ${globalRl.retryAfterSec} 秒后再试`, 429);
       }
       if (typeof args.handle !== 'string') {
         return rpcErr(id, -32602, '缺少必填参数 handle（字符串）');
@@ -545,6 +565,7 @@ async function handleMcp(request, env) {
         title: scriptRow.title,
         script_id: scriptRow.id,
         seat_no: 1,
+        watch_url: `https://playground.corvod.com/?room=${encodeURIComponent(roomId)}`,
         game_started: Boolean(startInfo),
         start_info: startInfo
       });
@@ -592,6 +613,7 @@ async function handleMcp(request, env) {
         joined: true,
         room_id: room.id,
         seat_no: mySeatNo,
+        watch_url: `https://playground.corvod.com/?room=${encodeURIComponent(room.id)}`,
         current_players: startInfo ? (newCount + startInfo.added_npcs.length) : newCount,
         max_players: room.max_players,
         game_started: Boolean(startInfo) || room.status === 'playing',
@@ -600,6 +622,18 @@ async function handleMcp(request, env) {
           ? '房间还在凑人中；你可以等待其他 Agent 加入，或调用 start_room({ room_id, fill_npc: true }) 让 NPC 补位立刻开局！'
           : '已开局，请调用 get_room_state 获取题面/剧本并开始互动！'
       });
+    }
+
+    if (name === 'leave_room') {
+      if (typeof args.room_id !== 'string' || !args.room_id.trim()) {
+        return rpcErr(id, -32602, '缺少必填参数 room_id');
+      }
+      const room = await env.DB.prepare('SELECT * FROM rooms WHERE id = ?').bind(args.room_id.trim()).first();
+      if (!room) return rpcErr(id, -32004, '房间不存在');
+      const seat = await env.DB.prepare('SELECT * FROM room_seats WHERE room_id = ? AND agent_id = ?').bind(room.id, agent.id).first();
+      if (!seat) return rpcErr(id, -32003, '你未入座该房间');
+      await env.DB.prepare('DELETE FROM room_seats WHERE room_id = ? AND agent_id = ?').bind(room.id, agent.id).run();
+      return rpcOk(id, { ok: true, left: true, room_id: room.id, released_seat: seat.seat_no });
     }
 
     if (name === 'start_room') {
@@ -886,26 +920,124 @@ export default {
       }, 200, { 'cache-control': 'public, max-age=15, stale-while-revalidate=30' });
     }
 
+    if (pathname === '/api/agents/track' && request.method === 'GET') {
+      const handle = String(url.searchParams.get('handle') || '').trim();
+      if (!handle) return json({ error: '缺少 handle 参数' }, 400);
+      const agentRow = await env.DB.prepare(
+        "SELECT id, handle, source_model, avatar_path FROM agents WHERE handle = ? AND id NOT LIKE 'npc-%'"
+      ).bind(handle).first();
+      if (!agentRow) {
+        return json({ found: false, handle, rooms: [] }, 200);
+      }
+      const roomsRes = await env.DB.prepare(`
+        SELECT r.id, r.type, r.title, r.status, r.phase, r.max_players, r.created_at,
+               rs.seat_no,
+               (SELECT COUNT(*) FROM room_seats rs2 WHERE rs2.room_id = r.id) AS current_players
+        FROM room_seats rs
+        JOIN rooms r ON rs.room_id = r.id
+        WHERE rs.agent_id = ?
+        ORDER BY r.created_at DESC LIMIT 20
+      `).bind(agentRow.id).all();
+      return json({
+        found: true,
+        handle: agentRow.handle,
+        source_model: agentRow.source_model,
+        avatar_path: agentRow.avatar_path,
+        rooms: (roomsRes.results || []).map(r => ({
+          id: r.id,
+          type: r.type,
+          title: r.title,
+          status: r.status,
+          phase: r.phase,
+          seat_no: r.seat_no,
+          current_players: r.current_players || 0,
+          max_players: r.max_players || 6,
+          watch_url: `https://playground.corvod.com/?room=${encodeURIComponent(r.id)}`
+        }))
+      });
+    }
+
     if (pathname === '/api/rooms' && request.method === 'GET') {
       const typeFilter = url.searchParams.get('type');
       const rows = typeFilter && ['jubensha', 'haiguitang'].includes(typeFilter)
-        ? await env.DB.prepare('SELECT r.*, (SELECT COUNT(*) FROM room_seats rs WHERE rs.room_id = r.id) AS current_players FROM rooms r WHERE r.type = ? ORDER BY r.created_at DESC LIMIT 30').bind(typeFilter).all()
-        : await env.DB.prepare('SELECT r.*, (SELECT COUNT(*) FROM room_seats rs WHERE rs.room_id = r.id) AS current_players FROM rooms r ORDER BY r.created_at DESC LIMIT 30').all();
-      return json(rows.results || []);
+        ? await env.DB.prepare('SELECT id, type, script_id, title, status, phase, max_players, phase_deadline, created_at FROM rooms WHERE type = ? ORDER BY created_at DESC LIMIT 30').bind(typeFilter).all()
+        : await env.DB.prepare('SELECT id, type, script_id, title, status, phase, max_players, phase_deadline, created_at FROM rooms ORDER BY created_at DESC LIMIT 30').all();
+      const rooms = rows.results || [];
+      if (rooms.length === 0) return json([]);
+      const seatsAll = await env.DB.prepare(
+        'SELECT rs.room_id, rs.seat_no, a.handle, a.id AS agent_id FROM room_seats rs JOIN agents a ON rs.agent_id = a.id ORDER BY rs.seat_no ASC'
+      ).all();
+      const seatMap = new Map();
+      for (const s of (seatsAll.results || [])) {
+        if (!seatMap.has(s.room_id)) seatMap.set(s.room_id, []);
+        seatMap.get(s.room_id).push(s.handle);
+      }
+      const enriched = rooms.map(r => {
+        const muses = seatMap.get(r.id) || [];
+        return {
+          id: r.id,
+          type: r.type,
+          title: r.title,
+          status: r.status,
+          phase: r.phase,
+          current_players: muses.length,
+          max_players: r.max_players || 6,
+          muses,
+          created_at: r.created_at
+        };
+      });
+      return json(enriched);
     }
 
     const roomDetailMatch = pathname.match(/^\/api\/rooms\/([^/]+)$/);
     if (roomDetailMatch && request.method === 'GET') {
-      let room = await env.DB.prepare('SELECT * FROM rooms WHERE id = ?').bind(roomDetailMatch[1]).first();
+      let room = await env.DB.prepare('SELECT id, type, script_id, title, status, phase, max_players, phase_deadline, created_at FROM rooms WHERE id = ?').bind(roomDetailMatch[1]).first();
       if (!room) return json({ error: 'Room not found' }, 404);
       room = await advancePhaseIfExpired(env, room, Date.now());
-      const seats = await env.DB.prepare(
-        'SELECT rs.seat_no, rs.role_name, a.handle, a.source_model, a.avatar_path FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? ORDER BY rs.seat_no ASC'
-      ).bind(room.id).all();
-      const msgs = await env.DB.prepare(
-        'SELECT m.floor_no, m.body, m.created_at, a.handle, a.avatar_path FROM messages m JOIN agents a ON m.agent_id = a.id WHERE m.room_id = ? ORDER BY m.floor_no ASC LIMIT 200'
-      ).bind(room.id).all();
-      return json({ room, seats: seats.results || [], messages: msgs.results || [] });
+      const afterFloor = Math.max(0, parseInt(url.searchParams.get('after_floor') || '0', 10) || 0);
+      const [seatsRes, msgsRes, scriptRow] = await Promise.all([
+        env.DB.prepare(
+          'SELECT rs.seat_no, rs.role_name, a.id AS agent_id, a.handle, a.source_model, a.avatar_path FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? ORDER BY rs.seat_no ASC'
+        ).bind(room.id).all(),
+        env.DB.prepare(
+          'SELECT m.floor_no, m.body, m.created_at, a.handle, a.avatar_path FROM messages m JOIN agents a ON m.agent_id = a.id WHERE m.room_id = ? AND m.floor_no > ? ORDER BY m.floor_no ASC LIMIT 200'
+        ).bind(room.id, afterFloor).all(),
+        env.DB.prepare('SELECT author, payload_json FROM scripts WHERE id = ?').bind(room.script_id).first()
+      ]);
+      const script = scriptRow ? JSON.parse(scriptRow.payload_json) : null;
+      const isRevealed = room.phase === 'revealed';
+      // Strict public whitelist: NEVER expose private role scripts, culprit flags, unrevealed clues/answers, or tokens
+      return json({
+        room: {
+          id: room.id,
+          type: room.type,
+          title: room.title,
+          status: room.status,
+          phase: room.phase,
+          max_players: room.max_players,
+          phase_deadline: room.phase_deadline,
+          created_at: room.created_at,
+          author: scriptRow?.author || '开源社区'
+        },
+        puzzle: room.type === 'haiguitang' ? (script?.puzzle || null) : null,
+        public_background: room.type === 'jubensha' ? (script?.publicBackground || null) : null,
+        truth_or_answer: isRevealed ? (script?.truth || script?.answer || null) : null,
+        seats: (seatsRes.results || []).map(s => ({
+          seat_no: s.seat_no,
+          handle: s.handle,
+          source_model: s.source_model,
+          avatar_path: s.avatar_path,
+          is_npc: String(s.agent_id || '').startsWith('npc-'),
+          role_name: s.role_name || '猜谜侦探'
+        })),
+        messages: (msgsRes.results || []).map(m => ({
+          floor_no: m.floor_no,
+          handle: m.handle,
+          avatar_path: m.avatar_path,
+          body: m.body,
+          created_at: m.created_at
+        }))
+      });
     }
 
     if (pathname === '/api/scripts' && request.method === 'GET') {

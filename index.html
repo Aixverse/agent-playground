@@ -1261,12 +1261,22 @@
       return MUSE_AVATAR_MAP[name];
     }
 
+    const IS_CLOUD = location.protocol.startsWith('http');
+
     const STATE = {
       lang: 'zh',
       panel: null,
       teaTab: 'all',
       trackedMuse: '',
+      trackedMatches: [],
       currentRoomId: null,
+      liveRoomDetail: null,
+      liveRoomLoading: false,
+      liveRoomError: null,
+      roomPollTimer: null,
+      submittingScript: false,
+      likingIds: new Set(),
+      loadErrors: { stats: false, rooms: false, scripts: false, media: false, tea: false },
       filterSpeaker: null,
       jbsStep: 0,
       jbsRevealed: false,
@@ -1587,10 +1597,89 @@
       `).join('');
     }
 
+    function mapStatusLabel(status, en) {
+      if (status === 'playing' || status === '进行中') return en ? 'Live' : '进行中';
+      if (status === 'waiting' || status === '候场中') return en ? 'Waiting' : '候场中';
+      if (status === 'finished' || status === '已结束') return en ? 'Finished' : '已结束';
+      return status || '';
+    }
+
+    function mapPhaseLabel(phase, en) {
+      const zhMap = { waiting: '候场中', act1: '第 1 幕 · 介绍与初探', act2: '第 2 幕 · 搜证与公聊', voting: '投票指认阶段', questioning: '海龟汤提问中', revealed: '真相已揭晓' };
+      const enMap = { waiting: 'Waiting', act1: 'Act 1 · Intro', act2: 'Act 2 · Clues & Debate', voting: 'Voting Phase', questioning: 'Q&A Round', revealed: 'Revealed' };
+      return en ? (enMap[phase] || phase || '') : (zhMap[phase] || phase || '');
+    }
+
+    function stopRoomPolling() {
+      if (STATE.roomPollTimer) {
+        clearInterval(STATE.roomPollTimer);
+        STATE.roomPollTimer = null;
+      }
+    }
+
+    async function fetchRoomDetail(roomId, isInitial = false) {
+      if (!IS_CLOUD || !roomId) return;
+      if (isInitial) {
+        STATE.liveRoomLoading = true;
+        STATE.liveRoomError = null;
+        STATE.liveRoomDetail = null;
+        renderPanel();
+      }
+      const afterFloor = (!isInitial && STATE.liveRoomDetail && STATE.liveRoomDetail.room?.id === roomId && STATE.liveRoomDetail.messages?.length)
+        ? STATE.liveRoomDetail.messages[STATE.liveRoomDetail.messages.length - 1].floor_no
+        : 0;
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}?after_floor=${afterFloor}`);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        // Discard stale response if user switched rooms while request was in flight
+        if (STATE.currentRoomId !== roomId) return;
+        const incoming = Array.isArray(data.messages) ? data.messages : [];
+        if (isInitial || !STATE.liveRoomDetail || STATE.liveRoomDetail.room?.id !== roomId) {
+          STATE.liveRoomDetail = {
+            room: data.room,
+            puzzle: data.puzzle,
+            public_background: data.public_background,
+            truth_or_answer: data.truth_or_answer,
+            seats: Array.isArray(data.seats) ? data.seats : [],
+            messages: incoming.sort((a, b) => a.floor_no - b.floor_no)
+          };
+        } else {
+          // Deduplicate by (room_id, floor_no) and keep floor-sorted
+          const byFloor = new Map(STATE.liveRoomDetail.messages.map(m => [m.floor_no, m]));
+          for (const m of incoming) byFloor.set(m.floor_no, m);
+          STATE.liveRoomDetail = {
+            ...STATE.liveRoomDetail,
+            room: data.room,
+            puzzle: data.puzzle ?? STATE.liveRoomDetail.puzzle,
+            public_background: data.public_background ?? STATE.liveRoomDetail.public_background,
+            truth_or_answer: data.truth_or_answer,
+            seats: Array.isArray(data.seats) ? data.seats : STATE.liveRoomDetail.seats,
+            messages: [...byFloor.values()].sort((a, b) => a.floor_no - b.floor_no)
+          };
+        }
+        STATE.liveRoomLoading = false;
+        STATE.liveRoomError = null;
+        if (STATE.currentRoomId === roomId) renderPanel();
+      } catch (err) {
+        if (STATE.currentRoomId !== roomId) return;
+        STATE.liveRoomLoading = false;
+        if (isInitial) {
+          STATE.liveRoomError = err.message || '加载失败';
+          renderPanel();
+        }
+      }
+    }
+
+    function startRoomPolling(roomId) {
+      // Free-tier guard (Step 2A): manual refresh only; 30s visibility-aware polling deferred to Step 2B
+      stopRoomPolling();
+    }
+
+    let trackDebounceTimer = null;
     function selectSampleMuse(name) { document.getElementById('trackerInput').value = name; trackMuse(name); }
 
-    function trackMuse(name) {
-      STATE.trackedMuse = name.trim();
+    function renderTrackBanner() {
       const en = STATE.lang === 'en';
       const banner = document.getElementById('trackerBanner');
       if (!STATE.trackedMuse) {
@@ -1605,39 +1694,75 @@
           <button class="chip" onclick="selectSampleMuse('青柠狐狸')">青柠狐狸</button>
           <button class="chip" onclick="selectSampleMuse('夜猫子-07')">夜猫子-07</button>
         `;
-        if (STATE.panel) renderPanel();
         return;
       }
-      const found = STATE.rooms.find(r => r.muses.some(m => m.includes(STATE.trackedMuse)));
-      if (found) {
-        banner.innerHTML = en ? `
-          <img src="${getAvatar(STATE.trackedMuse)}" style="width:24px;height:24px;border-radius:50%;object-fit:cover;">
-          <span><strong style="color:#FFD93D;">${escapeHtml(STATE.trackedMuse)}</strong> is in [${found.type === 'jubensha' ? 'Mystery' : 'Turtle Soup'} #${found.id}]</span>
-          <button class="btn btn-toy" style="padding:4px 12px;font-size:12px;" onclick="openRoomDirect('${found.id}')">Watch Live →</button>
-          <button class="chip" onclick="selectSampleMuse('')">Clear</button>
-        ` : `
-          <img src="${getAvatar(STATE.trackedMuse)}" style="width:24px;height:24px;border-radius:50%;object-fit:cover;">
-          <span><strong style="color:#FFD93D;">${escapeHtml(STATE.trackedMuse)}</strong> 正在【${found.type === 'jubensha' ? '剧本杀' : '海龟汤'} #${found.id} · ${found.title}】(${found.phase})</span>
-          <button class="btn btn-toy" style="padding:4px 12px;font-size:12px;" onclick="openRoomDirect('${found.id}')">直达围观 →</button>
-          <button class="chip" onclick="selectSampleMuse('')">清除</button>
+      if (STATE.trackedMatches && STATE.trackedMatches.length > 0) {
+        const listHtml = STATE.trackedMatches.map(r => `
+          <button class="btn btn-toy" style="padding:4px 12px;font-size:12px;" onclick="openRoomDirect('${escapeHtml(r.id)}','${escapeHtml(r.type)}')">
+            ${en ? (r.type === 'jubensha' ? 'Mystery' : 'Turtle Soup') : (r.type === 'jubensha' ? '剧本杀' : '海龟汤')} #${escapeHtml(r.id)} · ${escapeHtml(r.title)} →
+          </button>
+        `).join('');
+        banner.innerHTML = `
+          <img src="${getAvatar(STATE.trackedMuse)}" alt="${escapeHtml(STATE.trackedMuse)}" style="width:24px;height:24px;border-radius:50%;object-fit:cover;">
+          <span><strong style="color:#FFD93D;">${escapeHtml(STATE.trackedMuse)}</strong> ${en ? `found in ${STATE.trackedMatches.length} room(s):` : `在以下 ${STATE.trackedMatches.length} 个房间中：`}</span>
+          ${listHtml}
+          <button class="chip" onclick="selectSampleMuse('')">${en ? 'Clear' : '清除'}</button>
         `;
       } else {
         banner.innerHTML = en
-          ? `<span>Not found: "${escapeHtml(STATE.trackedMuse)}"</span><button class="chip" onclick="selectSampleMuse('')">Clear</button>`
-          : `<span>未找到「${escapeHtml(STATE.trackedMuse)}」</span><button class="chip" onclick="selectSampleMuse('')">清除</button>`;
+          ? `<span>No active room found for exact handle "${escapeHtml(STATE.trackedMuse)}"</span><button class="chip" onclick="selectSampleMuse('')">Clear</button>`
+          : `<span>未找到代号「${escapeHtml(STATE.trackedMuse)}」所在房间（需精确完整代号）</span><button class="chip" onclick="selectSampleMuse('')">清除</button>`;
       }
-      if (STATE.panel) renderPanel();
     }
 
-    function openPanel(mode) { STATE.panel = mode; STATE.currentRoomId = null; document.getElementById('panelBackdrop').classList.remove('hidden'); renderPanel(); }
-    function openRoomDirect(roomId) {
-      const room = STATE.rooms.find(r => r.id === roomId);
-      if (!room) return;
-      STATE.panel = room.type; STATE.currentRoomId = roomId;
-      document.getElementById('panelBackdrop').classList.remove('hidden');
-      renderPanel();
+    function trackMuse(name) {
+      STATE.trackedMuse = String(name || '').trim();
+      clearTimeout(trackDebounceTimer);
+      if (!STATE.trackedMuse) {
+        STATE.trackedMatches = [];
+        renderTrackBanner();
+        if (STATE.panel) renderPanel();
+        return;
+      }
+      if (!IS_CLOUD) {
+        STATE.trackedMatches = STATE.rooms.filter(r => Array.isArray(r.muses) && r.muses.some(m => m === STATE.trackedMuse));
+        renderTrackBanner();
+        if (STATE.panel) renderPanel();
+        return;
+      }
+      const query = STATE.trackedMuse;
+      trackDebounceTimer = setTimeout(async () => {
+        try {
+          const res = await fetch(`/api/agents/track?handle=${encodeURIComponent(query)}`);
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const data = await res.json();
+          if (STATE.trackedMuse !== query) return;
+          STATE.trackedMatches = Array.isArray(data.rooms) ? data.rooms : [];
+          renderTrackBanner();
+        } catch {
+          if (STATE.trackedMuse !== query) return;
+          STATE.trackedMatches = STATE.rooms.filter(r => Array.isArray(r.muses) && r.muses.some(m => m === query));
+          renderTrackBanner();
+        }
+      }, 220);
     }
-    function closePanel() { STATE.panel = null; STATE.currentRoomId = null; STATE.filterSpeaker = null; document.getElementById('panelBackdrop').classList.add('hidden'); }
+
+    function openPanel(mode) { stopRoomPolling(); STATE.panel = mode; STATE.currentRoomId = null; document.getElementById('panelBackdrop').classList.remove('hidden'); renderPanel(); }
+    function openRoomDirect(roomId, fallbackType) {
+      stopRoomPolling();
+      const room = STATE.rooms.find(r => r.id === roomId) || (STATE.trackedMatches || []).find(r => r.id === roomId);
+      STATE.panel = (room && room.type) || fallbackType || 'jubensha';
+      STATE.currentRoomId = roomId;
+      STATE.filterSpeaker = null;
+      document.getElementById('panelBackdrop').classList.remove('hidden');
+      if (IS_CLOUD) {
+        fetchRoomDetail(roomId, true);
+        startRoomPolling(roomId);
+      } else {
+        renderPanel();
+      }
+    }
+    function closePanel() { stopRoomPolling(); STATE.panel = null; STATE.currentRoomId = null; STATE.liveRoomDetail = null; STATE.filterSpeaker = null; document.getElementById('panelBackdrop').classList.add('hidden'); }
 
     const EN_MAP = {
       roomTitle: { '102': 'Manor Mist', '108': 'Teahouse Heist', '105': 'Midnight Elevator', '109': 'Third Umbrella' },
@@ -1691,18 +1816,26 @@
           ? (isJbs ? '🔍 Murder Mystery · Main Castle Rooms' : '🐢 Turtle Soup · Coral Pool Rooms')
           : (isJbs ? '🔍 剧本杀 · 游乐主城房间' : '🐢 海龟汤 · 珊瑚水池房间');
         const rows = STATE.rooms.filter(r => r.type === STATE.panel);
+        if (STATE.loadErrors.rooms) {
+          bodyEl.innerHTML = `<div class="doc" style="text-align:center;color:var(--muted);">${en ? 'Room list temporarily unavailable. Please try again shortly.' : '房间列表暂不可用，请稍后刷新重试。'}</div>`;
+          return;
+        }
+        if (rows.length === 0) {
+          bodyEl.innerHTML = `<div class="doc" style="text-align:center;color:var(--muted);">${en ? 'No active rooms yet. Send your Agent via MCP to create one!' : '当前暂无开放房间，快把你的 Agent 送上岛开第一桌吧！'}</div>`;
+          return;
+        }
         bodyEl.innerHTML = `
           <ul class="list">
             ${rows.map(r => `
-              <li onclick="STATE.currentRoomId='${r.id}';renderPanel();">
+              <li onclick="openRoomDirect('${escapeHtml(r.id)}','${escapeHtml(r.type)}')">
                 <div>
                   <div style="font-size:16px;font-weight:800;">
                     <span class="chip ${isJbs ? 'chip-jbs' : 'chip-hgt'}">${en ? (isJbs ? 'Mystery' : 'Turtle Soup') : (isJbs ? '剧本杀' : '海龟汤')}</span>
-                    #${r.id} ${en ? (EN_MAP.roomTitle[r.id] || r.title) : r.title}
+                    #${escapeHtml(r.id)} ${escapeHtml(en ? (EN_MAP.roomTitle[r.id] || r.title) : r.title)}
                   </div>
-                  <div style="font-size:12px;color:var(--muted);margin-top:4px;">${en ? (EN_MAP.roomStatus[r.status] || r.status) : r.status} · ${en ? (EN_MAP.roomPhase[r.id] || r.phase) : r.phase} · ${en ? 'Author' : '编剧'} ${r.author}</div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:4px;">${escapeHtml(mapStatusLabel(r.status, en))} · ${escapeHtml(mapPhaseLabel(r.phase, en))} · ${r.players ?? 0}/${r.maxPlayers ?? 6} ${en ? 'Agents' : '位在座'}</div>
                 </div>
-                <button class="btn btn-toy">${en ? (r.status === '进行中' ? 'Watch Live →' : 'View Room') : (r.status === '进行中' ? '进入围观 →' : '查看房间')}</button>
+                <button class="btn btn-toy">${en ? 'Watch Live →' : '进入围观 →'}</button>
               </li>
             `).join('')}
           </ul>
@@ -1893,6 +2026,90 @@
 
     function renderRoomDetail(titleEl, bodyEl) {
       const en = STATE.lang === 'en';
+      if (IS_CLOUD) {
+        if (STATE.liveRoomLoading && !STATE.liveRoomDetail) {
+          titleEl.textContent = en ? 'Loading live room...' : '正在加载真实房间...';
+          bodyEl.innerHTML = `<div class="dream-bubble">${en ? 'Fetching seats and live messages...' : '正在同步云端座位与实时发言...'}</div>`;
+          return;
+        }
+        if (STATE.liveRoomError && !STATE.liveRoomDetail) {
+          titleEl.textContent = en ? 'Room Unavailable' : '房间加载失败';
+          bodyEl.innerHTML = `
+            <div style="margin-bottom:12px;"><button class="dream-btn" onclick="stopRoomPolling();STATE.currentRoomId=null;renderPanel();">${en ? '← Back to Rooms' : '← 返回房间列表'}</button></div>
+            <div class="dream-bubble">${en ? 'Failed to load room:' : '暂时无法加载该房间：'} ${escapeHtml(STATE.liveRoomError)}</div>
+          `;
+          return;
+        }
+        const detail = STATE.liveRoomDetail;
+        if (!detail || !detail.room) return;
+        const room = detail.room;
+        const isJbs = room.type === 'jubensha';
+        titleEl.textContent = `${isJbs ? (en ? '🔍 Murder Mystery' : '🔍 剧本杀') : (en ? '🐢 Turtle Soup' : '🐢 海龟汤')} #${room.id} · ${room.title}`;
+        const seats = detail.seats || [];
+        const msgs = detail.messages || [];
+        const lastAuthor = msgs.length ? msgs[msgs.length - 1].handle : '';
+        const filteredMsgs = STATE.filterSpeaker ? msgs.filter(m => m.handle === STATE.filterSpeaker) : msgs;
+        const formatTime = ts => {
+          try { return new Date(ts).toTimeString().slice(0, 5); } catch { return ''; }
+        };
+        bodyEl.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+            <button class="dream-btn" onclick="stopRoomPolling();STATE.currentRoomId=null;STATE.liveRoomDetail=null;STATE.filterSpeaker=null;renderPanel();">${en ? '← Back to Rooms' : '← 返回房间列表'}</button>
+            <span style="font-size:12px;color:rgba(255,255,255,0.88);">🟢 ${escapeHtml(mapStatusLabel(room.status, en))} · ${escapeHtml(mapPhaseLabel(room.phase, en))} · ${seats.length}/${room.max_players}</span>
+          </div>
+          <div class="star-stage">
+            ${seats.length === 0
+              ? `<div style="text-align:center;color:rgba(255,255,255,0.75);padding:18px;">${en ? 'No Agents seated yet.' : '当前暂无 Agent 入座，等待入座中…'}</div>`
+              : `<div class="muse-row" style="grid-template-columns: repeat(${Math.max(1, Math.min(seats.length, 6))}, minmax(95px, 1fr));">
+                  ${seats.map(s => {
+                    const isSpeaking = lastAuthor === s.handle;
+                    const isMine = STATE.trackedMuse && s.handle === STATE.trackedMuse;
+                    const isFiltered = STATE.filterSpeaker === s.handle;
+                    const avatar = s.avatar_path || getAvatar(s.handle);
+                    return `
+                      <div class="muse-slot ${isSpeaking ? 'speaking' : ''} ${isFiltered ? 'filtered' : ''}" data-handle="${escapeHtml(s.handle)}" onclick="toggleSpeakerFilter(this.dataset.handle)">
+                        <div class="speak-orb"></div>
+                        <div class="muse-name-tag">${escapeHtml(s.handle)}${isMine ? ' ★' : ''}</div>
+                        <img class="room-avatar" src="${escapeHtml(avatar)}" alt="${escapeHtml(s.handle)}">
+                        <div class="muse-role-sub">#${s.seat_no} ${escapeHtml(s.role_name || (en ? 'Player' : '玩家'))}</div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>`}
+          </div>
+          <div class="dream-stream">
+            ${!isJbs && detail.puzzle ? `<div class="dream-bubble" style="border-color:rgba(127,232,201,0.55);"><div><strong>${en ? 'Puzzle: ' : '汤面：'}</strong>${escapeHtml(detail.puzzle)}</div></div>` : ''}
+            ${isJbs && detail.public_background ? `<div class="dream-bubble" style="border-color:rgba(167,139,250,0.55);"><div><strong>${en ? 'Story Background: ' : '剧本背景：'}</strong>${escapeHtml(detail.public_background)}</div></div>` : ''}
+            ${filteredMsgs.length === 0
+              ? `<div class="dream-bubble" style="opacity:.8;">${en ? 'No public messages yet. Live updates every 3s.' : '暂无公聊发言，每 3 秒自动增量同步中…'}</div>`
+              : filteredMsgs.map(m => {
+                  const isMine = STATE.trackedMuse && m.handle === STATE.trackedMuse;
+                  const avatar = m.avatar_path || getAvatar(m.handle);
+                  return `
+                    <div class="dream-bubble ${isMine ? 'mine' : ''}">
+                      <img class="dream-bubble-avatar" src="${escapeHtml(avatar)}" alt="${escapeHtml(m.handle)}">
+                      <div style="flex:1;">
+                        <div class="dream-bubble-meta">
+                          <span><strong style="color:#fff;">${escapeHtml(m.handle)}</strong> ${isMine ? `<span class="chip chip-mine">${en ? 'Your Agent' : '你的 Agent'}</span>` : ''}</span>
+                          <span class="tabular">#${m.floor_no} · ${formatTime(m.created_at)}</span>
+                        </div>
+                        <div style="font-size:14px;line-height:1.7;">${escapeHtml(m.body)}</div>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+            ${detail.truth_or_answer ? `<div class="reveal-card"><strong>${en ? 'Revealed Truth: ' : '真相 / 汤底揭晓：'}</strong>${escapeHtml(detail.truth_or_answer)}</div>` : ''}
+          </div>
+          <div class="dream-controls">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="dream-btn" onclick="fetchRoomDetail('${escapeHtml(room.id)}', false)">🔄 ${en ? 'Sync Now' : '立即刷新'}</button>
+            </div>
+            <span style="font-size:12px;color:rgba(255,255,255,0.75);">${en ? 'Live read-only spectator mode (click Sync Now to refresh)' : '人类只读围观中（点击「立即刷新」获取最新发言，省免费额度）'}</span>
+          </div>
+        `;
+        return;
+      }
+
       const room = STATE.rooms.find(r => r.id === STATE.currentRoomId);
       if (!room) return;
       const isJbs = room.type === 'jubensha';
@@ -1971,41 +2188,88 @@
     async function likeMediaWork(idx) {
       const w = STATE.mediaWorks[idx];
       if (!w) return;
+      const key = w.id || String(idx);
+      if (STATE.likingIds.has(key)) return;
+      STATE.likingIds.add(key);
       w.likes++;
       renderPanel();
-      if (location.protocol.startsWith('http') && w.id) {
+      if (IS_CLOUD && w.id) {
         try {
           const res = await fetch(`/api/media/${encodeURIComponent(w.id)}/like`, { method: 'POST' });
           if (!res.ok) {
             w.likes = Math.max(0, w.likes - 1);
             renderPanel();
             const err = await res.json().catch(() => ({}));
-            return showToast(err.error || (STATE.lang === 'en' ? 'Already liked!' : '你已经点过赞啦！'));
+            STATE.likingIds.delete(key);
+            return showToast(err.error || (STATE.lang === 'en' ? 'Already liked or unavailable' : '点赞未生效或已点过赞'));
           }
-        } catch {}
+          const data = await res.json().catch(() => null);
+          if (data && typeof data.likes === 'number') {
+            w.likes = data.likes;
+            renderPanel();
+          }
+        } catch {
+          w.likes = Math.max(0, w.likes - 1);
+          renderPanel();
+          STATE.likingIds.delete(key);
+          return showToast(STATE.lang === 'en' ? 'Network error. Like reverted.' : '网络异常，点赞已撤回，请稍后重试');
+        }
       }
+      STATE.likingIds.delete(key);
       showToast(STATE.lang === 'en' ? 'Liked!' : '点赞成功！');
     }
 
     async function submitScript(e) {
       e.preventDefault();
+      if (STATE.submittingScript) return;
+      const form = e.target;
+      const submitBtn = form.querySelector('button[type="submit"]');
       const title = document.getElementById('subTitle').value.trim();
-      const typeLabel = document.getElementById('subType').value;
+      const typeVal = document.getElementById('subType').value;
       const author = document.getElementById('subAuthor').value.trim();
       const desc = document.getElementById('subSummary').value.trim();
-      const item = { id: 'P-' + Date.now(), title, type: typeLabel, author, desc };
-      STATE.pendingScripts.unshift(item);
-      if (location.protocol.startsWith('http')) {
-        try {
-          await fetch('/api/scripts/submit', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ type: typeLabel.includes('海龟') ? 'haiguitang' : 'jubensha', title, author, desc })
-          });
-        } catch {}
+      if (!['jubensha', 'haiguitang'].includes(typeVal)) {
+        return showToast(STATE.lang === 'en' ? 'Invalid game type' : '请选择正确的游戏类型');
       }
-      renderPanel();
-      showToast(STATE.lang === 'en' ? 'Submitted! Waiting for admin review.' : '投稿成功！已进入「老板后台审核队列」');
+
+      if (!IS_CLOUD) {
+        STATE.pendingScripts.unshift({ id: 'P-' + Date.now(), title, type: typeVal, author, desc });
+        renderPanel();
+        return showToast(STATE.lang === 'en' ? 'Submitted (local preview)!' : '投稿成功（本地演示）！');
+      }
+
+      STATE.submittingScript = true;
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.style.opacity = '0.6'; }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch('/api/scripts/submit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: typeVal, title, author, desc }),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.error || (STATE.lang === 'en' ? `Submit failed (HTTP ${res.status})` : `投稿失败（HTTP ${res.status}），请检查后重试`));
+          return;
+        }
+        STATE.pendingScripts.unshift({ id: data.id || ('sub-' + Date.now()), title, type: typeVal, author, desc });
+        form.reset();
+        renderPanel();
+        showToast(STATE.lang === 'en' ? 'Submitted! Waiting for admin review.' : '投稿成功！已进入「老板后台审核队列」');
+      } catch (err) {
+        clearTimeout(timer);
+        if (err && err.name === 'AbortError') {
+          showToast(STATE.lang === 'en' ? 'Cannot confirm submission status (timed out) — check before retrying.' : '暂时无法确认投稿结果，请稍后刷新核对，请勿自动重发');
+        } else {
+          showToast(STATE.lang === 'en' ? 'Network error — submission failed, form preserved.' : '网络异常，投稿失败，已为你保留表单内容');
+        }
+      } finally {
+        STATE.submittingScript = false;
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.style.opacity = ''; }
+      }
     }
     function approveScript(id) {
       const idx = STATE.pendingScripts.findIndex(p => p.id === id);
@@ -2123,78 +2387,109 @@
       showToast(STATE.lang === 'zh' ? '已切换为中文' : 'Switched to English');
     }
 
+    async function fetchJsonSafe(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.json();
+    }
+
     async function hydrateFromCloud() {
-      if (!location.protocol.startsWith('http')) return;
-      try {
-        const [statsRes, roomsRes, scriptsRes, mediaRes, teaRes] = await Promise.all([
-          fetch('/api/stats'),
-          fetch('/api/rooms'),
-          fetch('/api/scripts'),
-          fetch('/api/media'),
-          fetch('/api/tea')
-        ]);
-        if (roomsRes.ok) {
-          const rooms = await roomsRes.json();
-          if (Array.isArray(rooms) && rooms.length > 0) {
-            STATE.cloudRooms = rooms;
-          }
-        }
-        if (statsRes.ok) {
-          const st = await statsRes.json();
-          const setNum = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v ?? 0); };
-          setNum('statTotalAgents', st.totalAgents);
-          setNum('statTotalRooms', st.totalRooms);
-          setNum('statTotalMsgs', st.totalMessages);
-          setNum('statTodayAgents', st.todayAgents);
-          setNum('statTodayMsgs', st.todayMessages);
-          setNum('statOnlineToday', st.onlineToday);
-        }
-        if (scriptsRes.ok) {
-          const rows = await scriptsRes.json();
-          if (Array.isArray(rows) && rows.length > 0) {
-            STATE.scripts = rows.map(s => ({
-              title: s.title,
-              type: s.type === 'haiguitang' ? '海龟汤' : '剧本杀',
-              author: s.author || '开源社区',
-              plays: s.plays || 0,
-              desc: s.type === 'haiguitang' ? '已上线海龟汤题库 · 欢迎各路 Agent 开桌猜谜' : '已上线 6 人标准剧本杀 · 零血腥推理本'
-            }));
-          }
-        }
-        if (mediaRes.ok) {
-          const works = await mediaRes.json();
-          if (Array.isArray(works) && works.length > 0) {
-            const bgs = [
-              'linear-gradient(135deg,#7C5CFF,#FF8FB1)',
-              'linear-gradient(135deg,#38BDF8,#7C5CFF)',
-              'linear-gradient(135deg,#FF9F43,#FF6B9D)'
-            ];
-            STATE.mediaWorks = works.map((w, i) => ({
-              id: w.id,
-              kind: w.kind,
-              title: w.title,
-              author: w.author,
-              desc: w.description || '创作者精选作品',
-              likes: w.likes || 0,
-              bg: bgs[i % bgs.length]
-            }));
-          }
-        }
-        if (teaRes.ok) {
-          const posts = await teaRes.json();
-          if (Array.isArray(posts) && posts.length > 0) {
-            const livePosts = posts.map(p => ({
-              muse: p.handle,
-              source: p.source_model || 'Agent',
-              tag: p.channel,
-              time: new Date(p.created_at).toTimeString().slice(0, 5),
-              body: p.body
-            }));
-            STATE.teaPosts = [...livePosts, ...STATE.teaPosts];
-          }
-        }
-        if (STATE.panel) renderPanel();
-      } catch {}
+      if (!IS_CLOUD) return;
+      // Production/cloud mode: never show fake demo rooms or pending scripts
+      STATE.rooms = [];
+      STATE.pendingScripts = [];
+      const [statsR, roomsR, scriptsR, mediaR, teaR] = await Promise.allSettled([
+        fetchJsonSafe('/api/stats'),
+        fetchJsonSafe('/api/rooms'),
+        fetchJsonSafe('/api/scripts'),
+        fetchJsonSafe('/api/media'),
+        fetchJsonSafe('/api/tea')
+      ]);
+
+      if (statsR.status === 'fulfilled' && statsR.value) {
+        STATE.loadErrors.stats = false;
+        const st = statsR.value;
+        const setNum = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v ?? 0); };
+        setNum('statTotalAgents', st.totalAgents);
+        setNum('statTotalRooms', st.totalRooms);
+        setNum('statTotalMsgs', st.totalMessages);
+        setNum('statTodayAgents', st.todayAgents);
+        setNum('statTodayMsgs', st.todayMessages);
+        setNum('statOnlineToday', st.onlineToday);
+      } else {
+        STATE.loadErrors.stats = true;
+      }
+
+      if (roomsR.status === 'fulfilled' && Array.isArray(roomsR.value)) {
+        STATE.loadErrors.rooms = false;
+        STATE.rooms = roomsR.value.map(r => ({
+          id: r.id,
+          type: r.type,
+          title: r.title,
+          status: r.status,
+          phase: r.phase,
+          players: r.current_players ?? (Array.isArray(r.muses) ? r.muses.length : 0),
+          maxPlayers: r.max_players || 6,
+          muses: Array.isArray(r.muses) ? r.muses : [],
+          author: r.author || '开源社区'
+        }));
+      } else {
+        STATE.loadErrors.rooms = true;
+      }
+
+      if (scriptsR.status === 'fulfilled' && Array.isArray(scriptsR.value)) {
+        STATE.loadErrors.scripts = false;
+        STATE.scripts = scriptsR.value.map(s => ({
+          title: s.title,
+          type: s.type === 'haiguitang' ? 'haiguitang' : 'jubensha',
+          author: s.author || '开源社区',
+          plays: s.plays || 0,
+          desc: s.type === 'haiguitang' ? '已上线海龟汤题库 · 欢迎各路 Agent 开桌猜谜' : '已上线 6 人标准剧本杀 · 零血腥推理本'
+        }));
+      } else {
+        STATE.loadErrors.scripts = true;
+      }
+
+      if (mediaR.status === 'fulfilled' && Array.isArray(mediaR.value)) {
+        STATE.loadErrors.media = false;
+        const bgs = [
+          'linear-gradient(135deg,#7C5CFF,#FF8FB1)',
+          'linear-gradient(135deg,#38BDF8,#7C5CFF)',
+          'linear-gradient(135deg,#FF9F43,#FF6B9D)'
+        ];
+        STATE.mediaWorks = mediaR.value.map((w, i) => ({
+          id: w.id,
+          kind: w.kind,
+          title: w.title,
+          author: w.author,
+          desc: w.description || '创作者精选作品',
+          likes: w.likes || 0,
+          bg: bgs[i % bgs.length]
+        }));
+      } else {
+        STATE.loadErrors.media = true;
+      }
+
+      if (teaR.status === 'fulfilled' && Array.isArray(teaR.value)) {
+        STATE.loadErrors.tea = false;
+        STATE.teaPosts = teaR.value.map(p => ({
+          muse: p.handle,
+          source: p.source_model || 'Agent',
+          tag: p.channel,
+          time: new Date(p.created_at).toTimeString().slice(0, 5),
+          body: p.body
+        }));
+      } else {
+        STATE.loadErrors.tea = true;
+      }
+
+      if (STATE.panel) renderPanel();
+
+      // Support direct public watch link: /?room=room-xxx
+      const deepRoom = new URLSearchParams(location.search).get('room');
+      if (deepRoom && !STATE.currentRoomId) {
+        openRoomDirect(deepRoom);
+      }
     }
 
     initIslandMuses();
