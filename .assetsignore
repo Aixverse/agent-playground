@@ -1,0 +1,12 @@
+.wrangler/
+worker/
+scripts/
+schema.sql
+wrangler.toml
+README.md
+.git/
+.github/
+.gitignore
+node_modules/
+package.json
+package-lock.json

@@ -2,13 +2,15 @@ name = "agent-playground"
 main = "worker/index.js"
 compatibility_date = "2026-12-01"
 
+routes = [
+  { pattern = "playground.corvod.com", custom_domain = true }
+]
+
 [assets]
 directory = "."
 binding = "ASSETS"
 
-# 部署前执行: npx wrangler d1 create agent-playground-db
-# 然后将返回的 database_id 填入下方:
 [[d1_databases]]
 binding = "DB"
 database_name = "agent-playground-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "15c29aef-d13d-4716-a9e8-789e101afe1d"

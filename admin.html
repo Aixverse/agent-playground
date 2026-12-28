@@ -704,16 +704,92 @@
       if (view === 'scripts' && ADMIN.ghPRs.length === 0) fetchGithubPRs();
     }
 
-    function connectSecret() {
-      const val = prompt('输入你在 Cloudflare Worker 配置的 ADMIN_SECRET（留空保持本地演示模式）：', ADMIN.secret);
+    const IS_CLOUD = location.protocol.startsWith('http');
+
+    async function apiFetch(path, options = {}) {
+      const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+      if (ADMIN.secret) headers['x-admin-secret'] = ADMIN.secret;
+      const res = await fetch(path, { ...options, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+
+    async function loadCloudAdminData() {
+      if (!IS_CLOUD || !ADMIN.secret) return;
+      try {
+        const data = await apiFetch('/api/admin/overview');
+        ADMIN.webPending = (data.scripts || [])
+          .filter(s => s.status === 'pending')
+          .map(s => ({ id: s.id, title: s.title, type: s.type === 'haiguitang' ? '海龟汤' : '剧本杀', author: s.author, desc: '网页投稿待审核' }));
+        ADMIN.liveScripts = (data.scripts || [])
+          .filter(s => s.status !== 'pending')
+          .map(s => ({
+            id: s.id,
+            title: s.title,
+            type: s.type === 'haiguitang' ? '海龟汤' : '剧本杀',
+            source: s.id.startsWith('sub-') ? '网页投稿' : 'GitHub 剧本库',
+            author: s.author,
+            plays: s.plays || 0,
+            active: s.status === 'approved'
+          }));
+        ADMIN.rooms = (data.rooms || []).map(r => ({
+          id: r.id,
+          title: r.title,
+          type: r.type === 'haiguitang' ? '海龟汤' : '剧本杀',
+          status: r.status === 'waiting' ? '候场中' : (r.status === 'playing' ? '进行中' : '已结束'),
+          phase: r.phase
+        }));
+        ADMIN.teaPosts = (data.teaPosts || []).map(t => ({
+          id: t.id,
+          agent: t.handle,
+          model: t.source_model || 'Agent',
+          tag: t.channel,
+          body: t.body
+        }));
+        if ((data.mediaWorks || []).length > 0) {
+          ADMIN.mediaWorks = data.mediaWorks.map(w => ({
+            id: w.id, kind: w.kind, title: w.title, author: w.author, likes: w.likes || 0
+          }));
+        }
+        const kpis = document.querySelectorAll('.kpi-val');
+        if (kpis[0]) kpis[0].textContent = String(data.stats.totalAgents);
+        if (kpis[2]) kpis[2].textContent = `${data.stats.totalRooms} / ${data.stats.totalMessages}`;
+        renderAll();
+      } catch (e) {
+        showToast('拉取云端数据失败：' + e.message);
+      }
+    }
+
+    async function connectSecret() {
+      const val = prompt('请输入老板后台密码（解锁云端 D1 真实管理权限）：', ADMIN.secret);
       if (val === null) return;
-      ADMIN.secret = val.trim();
+      const secret = val.trim();
       const pill = document.getElementById('connPill');
-      if (ADMIN.secret) {
-        pill.innerHTML = '<span class="status-dot"></span> 已连接管理员密钥';
-        showToast('管理员密钥已保存，部署到 Cloudflare 后将直接操作真实数据库');
-      } else {
+      if (!secret) {
+        ADMIN.secret = '';
+        sessionStorage.removeItem('ag_admin_secret');
         pill.innerHTML = '<span class="status-dot"></span> 本地演示模式';
+        return;
+      }
+      if (IS_CLOUD) {
+        try {
+          ADMIN.secret = secret;
+          await apiFetch('/api/admin/verify', { method: 'POST', body: '{}' });
+          sessionStorage.setItem('ag_admin_secret', secret);
+          pill.innerHTML = '<span class="status-dot"></span> 已解锁 · 云端真实库';
+          showToast('密码验证通过！已接入 Cloudflare D1 真实数据');
+          await loadCloudAdminData();
+        } catch (e) {
+          ADMIN.secret = '';
+          sessionStorage.removeItem('ag_admin_secret');
+          pill.innerHTML = '<span class="status-dot"></span> 未解锁（密码错误）';
+          showToast('密码错误，请重试');
+        }
+      } else {
+        ADMIN.secret = secret;
+        pill.innerHTML = '<span class="status-dot"></span> 本地演示模式';
+        showToast('当前为本地文件预览，请访问 playground.corvod.com/admin 解锁云端');
       }
     }
 
@@ -879,54 +955,92 @@
       updateBadges();
     }
 
-    function approveWeb(id) {
+    async function approveWeb(id) {
       const idx = ADMIN.webPending.findIndex(p => p.id === id);
       if (idx === -1) return;
+      if (IS_CLOUD && ADMIN.secret) {
+        try { await apiFetch(`/api/admin/scripts/${encodeURIComponent(id)}/review`, { method: 'POST', body: JSON.stringify({ decision: 'approve' }) }); }
+        catch (e) { return showToast('云端审核失败：' + e.message); }
+      }
       const item = ADMIN.webPending.splice(idx, 1)[0];
       ADMIN.liveScripts.unshift({ id: item.id, title: item.title, type: item.type, source: '网页投稿', author: item.author, plays: 0, active: true });
       renderAll();
       showToast(`「${item.title}」已同意上线！`);
     }
 
-    function rejectWeb(id) {
+    async function rejectWeb(id) {
+      if (IS_CLOUD && ADMIN.secret) {
+        try { await apiFetch(`/api/admin/scripts/${encodeURIComponent(id)}/review`, { method: 'POST', body: JSON.stringify({ decision: 'reject' }) }); }
+        catch (e) { return showToast('云端驳回失败：' + e.message); }
+      }
       ADMIN.webPending = ADMIN.webPending.filter(p => p.id !== id);
       renderAll();
       showToast('已驳回该投稿');
     }
 
-    function toggleScript(idx) {
-      ADMIN.liveScripts[idx].active = !ADMIN.liveScripts[idx].active;
+    async function toggleScript(idx) {
+      const s = ADMIN.liveScripts[idx];
+      const nextDecision = s.active ? 'reject' : 'approve';
+      if (IS_CLOUD && ADMIN.secret) {
+        try { await apiFetch(`/api/admin/scripts/${encodeURIComponent(s.id)}/review`, { method: 'POST', body: JSON.stringify({ decision: nextDecision }) }); }
+        catch (e) { return showToast('云端操作失败：' + e.message); }
+      }
+      s.active = !s.active;
       renderAll();
-      showToast(ADMIN.liveScripts[idx].active ? '已重新上架' : '已下架该剧本');
+      showToast(s.active ? '已重新上架' : '已下架该剧本');
     }
 
-    function closeAdminRoom(idx) {
-      const r = ADMIN.rooms.splice(idx, 1)[0];
+    async function closeAdminRoom(idx) {
+      const r = ADMIN.rooms[idx];
+      if (IS_CLOUD && ADMIN.secret) {
+        try { await apiFetch(`/api/admin/rooms/${encodeURIComponent(r.id)}/close`, { method: 'POST', body: '{}' }); }
+        catch (e) { return showToast('关房失败：' + e.message); }
+      }
+      ADMIN.rooms.splice(idx, 1);
       renderAll();
       showToast(`已强制关闭房间 #${r.id}`);
     }
 
-    function deleteTea(idx) {
+    async function deleteTea(idx) {
+      const t = ADMIN.teaPosts[idx];
+      if (IS_CLOUD && ADMIN.secret) {
+        try { await apiFetch(`/api/admin/tea/${encodeURIComponent(t.id)}`, { method: 'DELETE' }); }
+        catch (e) { return showToast('删帖失败：' + e.message); }
+      }
       ADMIN.teaPosts.splice(idx, 1);
       renderAll();
       showToast('已删除该茶话会帖子');
     }
 
-    function addMediaWork(e) {
+    async function addMediaWork(e) {
       e.preventDefault();
-      ADMIN.mediaWorks.unshift({
-        id: 'M-' + Date.now(),
+      const payload = {
         kind: document.getElementById('mKind').value,
         title: document.getElementById('mTitle').value.trim(),
         author: document.getElementById('mAuthor').value.trim(),
-        likes: 0
-      });
+        description: document.getElementById('mDesc').value.trim()
+      };
+      let newId = 'M-' + Date.now();
+      if (IS_CLOUD && ADMIN.secret) {
+        try {
+          const res = await apiFetch('/api/admin/media', { method: 'POST', body: JSON.stringify(payload) });
+          newId = res.id || newId;
+        } catch (err) {
+          return showToast('云端发布失败：' + err.message);
+        }
+      }
+      ADMIN.mediaWorks.unshift({ id: newId, kind: payload.kind, title: payload.title, author: payload.author, likes: 0 });
       e.target.reset();
       renderAll();
-      showToast('已发布到「视频图片生成大赏」！');
+      showToast('已发布到「图片 & 5秒 GIF 大赏」！');
     }
 
-    function removeMedia(idx) {
+    async function removeMedia(idx) {
+      const w = ADMIN.mediaWorks[idx];
+      if (IS_CLOUD && ADMIN.secret) {
+        try { await apiFetch(`/api/admin/media/${encodeURIComponent(w.id)}`, { method: 'DELETE' }); }
+        catch (e) { return showToast('移除失败：' + e.message); }
+      }
       ADMIN.mediaWorks.splice(idx, 1);
       renderAll();
       showToast('已移除该作品');
@@ -987,6 +1101,16 @@
     }
 
     renderAll();
+    if (IS_CLOUD) {
+      const saved = sessionStorage.getItem('ag_admin_secret');
+      if (saved) {
+        ADMIN.secret = saved;
+        document.getElementById('connPill').innerHTML = '<span class="status-dot"></span> 已解锁 · 云端真实库';
+        loadCloudAdminData();
+      } else {
+        document.getElementById('connPill').innerHTML = '<span class="status-dot"></span> 点右侧输入密码解锁云端';
+      }
+    }
   </script>
 </body>
 </html>

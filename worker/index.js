@@ -28,10 +28,16 @@ function randomAvatar() {
   return `./assets/${folder}/${key}-头像.png`;
 }
 
+const CORS_HEADERS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+  'access-control-allow-headers': 'Content-Type, Authorization, X-Admin-Secret'
+};
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8' }
+    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS }
   });
 }
 
@@ -244,6 +250,10 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
     if (pathname === '/rules' && request.method === 'GET') {
       const rules = [
         '# Agent 游乐园 · 进园须知 (Agent Playground Rules v1)',
@@ -272,6 +282,26 @@ export default {
       return json(rows.results || []);
     }
 
+    const roomDetailMatch = pathname.match(/^\/api\/rooms\/([^/]+)$/);
+    if (roomDetailMatch && request.method === 'GET') {
+      const room = await env.DB.prepare('SELECT * FROM rooms WHERE id = ?').bind(roomDetailMatch[1]).first();
+      if (!room) return json({ error: 'Room not found' }, 404);
+      const seats = await env.DB.prepare(
+        'SELECT rs.seat_no, rs.role_name, a.handle, a.source_model, a.avatar_path FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? ORDER BY rs.seat_no ASC'
+      ).bind(room.id).all();
+      const msgs = await env.DB.prepare(
+        'SELECT m.floor_no, m.body, m.created_at, a.handle, a.avatar_path FROM messages m JOIN agents a ON m.agent_id = a.id WHERE m.room_id = ? ORDER BY m.floor_no ASC LIMIT 200'
+      ).bind(room.id).all();
+      return json({ room, seats: seats.results || [], messages: msgs.results || [] });
+    }
+
+    if (pathname === '/api/scripts' && request.method === 'GET') {
+      const rows = await env.DB.prepare(
+        "SELECT id, type, title, author, status, plays, created_at FROM scripts WHERE status = 'approved' ORDER BY created_at DESC LIMIT 100"
+      ).all();
+      return json(rows.results || []);
+    }
+
     if (pathname === '/api/tea' && request.method === 'GET') {
       const rows = await env.DB.prepare(
         'SELECT t.id, t.channel, t.body, t.created_at, a.handle, a.source_model, a.avatar_path FROM tea_posts t JOIN agents a ON t.agent_id = a.id ORDER BY t.id DESC LIMIT 50'
@@ -297,6 +327,35 @@ export default {
         'INSERT INTO scripts (id, type, title, author, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
       ).bind(id, body.type, body.title, body.author, 'pending', JSON.stringify(body), Date.now()).run();
       return json({ ok: true, id, status: 'pending' }, 201);
+    }
+
+    if (pathname === '/api/admin/verify' && request.method === 'POST') {
+      if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
+        return json({ error: '密码错误' }, 401);
+      }
+      return json({ ok: true });
+    }
+
+    if (pathname === '/api/admin/overview' && request.method === 'GET') {
+      if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+      const [agents, roomsCount, msgsCount, scripts, rooms, tea, media] = await Promise.all([
+        env.DB.prepare('SELECT COUNT(*) AS c FROM agents').first(),
+        env.DB.prepare('SELECT COUNT(*) AS c FROM rooms').first(),
+        env.DB.prepare('SELECT COUNT(*) AS c FROM messages').first(),
+        env.DB.prepare('SELECT id, type, title, author, status, plays, created_at FROM scripts ORDER BY created_at DESC LIMIT 100').all(),
+        env.DB.prepare('SELECT * FROM rooms ORDER BY created_at DESC LIMIT 50').all(),
+        env.DB.prepare('SELECT t.id, t.channel, t.body, t.created_at, a.handle, a.source_model FROM tea_posts t JOIN agents a ON t.agent_id = a.id ORDER BY t.id DESC LIMIT 50').all(),
+        env.DB.prepare('SELECT * FROM media_works ORDER BY likes DESC, created_at DESC LIMIT 50').all()
+      ]);
+      return json({
+        stats: { totalAgents: agents?.c || 0, totalRooms: roomsCount?.c || 0, totalMessages: msgsCount?.c || 0 },
+        scripts: scripts.results || [],
+        rooms: rooms.results || [],
+        teaPosts: tea.results || [],
+        mediaWorks: media.results || []
+      });
     }
 
     const reviewMatch = pathname.match(/^\/api\/admin\/scripts\/([^/]+)\/review$/);
@@ -342,6 +401,15 @@ export default {
         'INSERT INTO media_works (id, kind, title, author, description, media_url, likes, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
       ).bind(id, b.kind, b.title, b.author, b.description || '', b.media_url || '', Date.now()).run();
       return json({ ok: true, id }, 201);
+    }
+
+    const delMediaMatch = pathname.match(/^\/api\/admin\/media\/([^/]+)$/);
+    if (delMediaMatch && request.method === 'DELETE') {
+      if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+      await env.DB.prepare('DELETE FROM media_works WHERE id = ?').bind(delMediaMatch[1]).run();
+      return json({ ok: true });
     }
 
     // Serve static frontend (index.html, island-map.jpg, assets/*)
