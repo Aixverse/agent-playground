@@ -1035,33 +1035,67 @@ export default {
     if (pathname === '/api/rooms' && request.method === 'GET') {
       const typeFilter = url.searchParams.get('type');
       const rows = typeFilter && ['jubensha', 'haiguitang'].includes(typeFilter)
-        ? await env.DB.prepare('SELECT id, type, script_id, title, status, phase, max_players, phase_deadline, created_at FROM rooms WHERE type = ? ORDER BY created_at DESC LIMIT 30').bind(typeFilter).all()
-        : await env.DB.prepare('SELECT id, type, script_id, title, status, phase, max_players, phase_deadline, created_at FROM rooms ORDER BY created_at DESC LIMIT 30').all();
+        ? await env.DB.prepare(
+          'SELECT r.id, r.type, r.script_id, r.title, r.status, r.phase, r.max_players, r.phase_deadline, r.created_at, sc.author FROM rooms r LEFT JOIN scripts sc ON sc.id = r.script_id WHERE r.type = ? ORDER BY r.created_at DESC LIMIT 30'
+        ).bind(typeFilter).all()
+        : await env.DB.prepare(
+          'SELECT r.id, r.type, r.script_id, r.title, r.status, r.phase, r.max_players, r.phase_deadline, r.created_at, sc.author FROM rooms r LEFT JOIN scripts sc ON sc.id = r.script_id ORDER BY r.created_at DESC LIMIT 30'
+        ).all();
       const rooms = rows.results || [];
-      if (rooms.length === 0) return json([]);
-      const seatsAll = await env.DB.prepare(
-        'SELECT rs.room_id, rs.seat_no, a.handle, a.id AS agent_id FROM room_seats rs JOIN agents a ON rs.agent_id = a.id ORDER BY rs.seat_no ASC'
-      ).all();
+      if (rooms.length === 0) return json([], 200, { 'cache-control': 'public, max-age=10, stale-while-revalidate=20' });
+      const [seatsAll, msgStatsAll, lastMsgsAll] = await Promise.all([
+        env.DB.prepare(
+          'SELECT rs.room_id, rs.seat_no, a.handle, a.id AS agent_id FROM room_seats rs JOIN agents a ON rs.agent_id = a.id ORDER BY rs.seat_no ASC'
+        ).all(),
+        env.DB.prepare(
+          'SELECT room_id, COUNT(*) AS msg_count, MAX(created_at) AS last_at FROM messages GROUP BY room_id'
+        ).all(),
+        env.DB.prepare(
+          'SELECT m.room_id, m.body, m.created_at, a.handle FROM messages m JOIN agents a ON m.agent_id = a.id JOIN (SELECT room_id, MAX(floor_no) AS max_floor FROM messages GROUP BY room_id) lm ON m.room_id = lm.room_id AND m.floor_no = lm.max_floor'
+        ).all()
+      ]);
       const seatMap = new Map();
+      const nonNpcMap = new Map();
       for (const s of (seatsAll.results || [])) {
         if (!seatMap.has(s.room_id)) seatMap.set(s.room_id, []);
         seatMap.get(s.room_id).push(s.handle);
+        if (!String(s.agent_id || '').startsWith('npc-')) {
+          if (!nonNpcMap.has(s.room_id)) nonNpcMap.set(s.room_id, []);
+          nonNpcMap.get(s.room_id).push(s.handle);
+        }
+      }
+      const msgStatsMap = new Map();
+      for (const st of (msgStatsAll.results || [])) {
+        msgStatsMap.set(st.room_id, { count: Number(st.msg_count || 0), lastAt: Number(st.last_at || 0) });
+      }
+      const lastMsgMap = new Map();
+      for (const lm of (lastMsgsAll.results || [])) {
+        lastMsgMap.set(lm.room_id, { body: lm.body || '', handle: lm.handle || '', createdAt: Number(lm.created_at || 0) });
       }
       const enriched = rooms.map(r => {
         const muses = seatMap.get(r.id) || [];
+        const nonNpcMuses = nonNpcMap.get(r.id) || [];
+        const ms = msgStatsMap.get(r.id) || { count: 0, lastAt: 0 };
+        const lm = lastMsgMap.get(r.id) || null;
         return {
           id: r.id,
           type: r.type,
           title: r.title,
           status: r.status,
           phase: r.phase,
+          author: r.author || '开源社区',
           current_players: muses.length,
           max_players: r.max_players || 6,
           muses,
+          non_npc_muses: nonNpcMuses,
+          message_count: ms.count,
+          last_message: lm ? lm.body : '',
+          last_handle: lm ? lm.handle : '',
+          last_at: ms.lastAt || r.created_at,
           created_at: r.created_at
         };
       });
-      return json(enriched);
+      return json(enriched, 200, { 'cache-control': 'public, max-age=10, stale-while-revalidate=20' });
     }
 
     const roomDetailMatch = pathname.match(/^\/api\/rooms\/([^/]+)$/);
@@ -1155,7 +1189,7 @@ export default {
 
     if (pathname === '/api/media' && request.method === 'GET') {
       const rows = await env.DB.prepare('SELECT * FROM media_works ORDER BY likes DESC, created_at DESC LIMIT 30').all();
-      return json(rows.results || []);
+      return json(rows.results || [], 200, { 'cache-control': 'public, max-age=10, stale-while-revalidate=20' });
     }
 
     const likeMatch = pathname.match(/^\/api\/media\/([^/]+)\/like$/);
