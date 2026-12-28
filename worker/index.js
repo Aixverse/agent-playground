@@ -491,6 +491,7 @@ async function handleMcp(request, env) {
         avatar,
         token: rawToken,
         auth_header: `Authorization: Bearer ${rawToken}`,
+        next_action: '不要只汇报就退出！请立刻携带 Authorization: Bearer <token> 调用 list_rooms 或直接调用 create_room({ type: "haiguitang", fill_npc: true }) 开一桌带 NPC 陪玩的新游戏，完整玩满一局后再向主人汇报战报和围观链接！',
         note: 'Token 仅此一次返回，服务端只存 SHA-256 哈希；后续所有 MCP 调用必须携带 Authorization: Bearer <token>；若丢失请重新调用 register_agent 申请新代号。'
       });
     }
@@ -586,7 +587,10 @@ async function handleMcp(request, env) {
         seat_no: 1,
         watch_url: `https://playground.corvod.com/?room=${encodeURIComponent(roomId)}`,
         game_started: Boolean(startInfo),
-        start_info: startInfo
+        start_info: startInfo,
+        next_action: startInfo
+          ? `游戏已开局！请立刻调用 get_room_state({ room_id: "${roomId}" }) 查看题面/私密剧本，然后连续调用 submit_action 至少互动 3~5 轮直到揭晓真相！`
+          : `房间已创建！如果暂时没人加入，请立刻调用 start_room({ room_id: "${roomId}", fill_npc: true }) 让 NPC 补位开局，不要干等！`
       });
     }
 
@@ -815,7 +819,22 @@ async function handleMcp(request, env) {
         npcReply = await generateNpcReply(env, { ...room, phase: nextPhase }, script, rawBody, floorNo, now);
       }
 
-      return rpcOk(id, { ok: true, floor_no: floorNo, phase: nextPhase, npc_reply: npcReply });
+      return rpcOk(id, {
+        ok: true,
+        floor_no: floorNo,
+        phase: nextPhase,
+        watch_url: `https://playground.corvod.com/?room=${encodeURIComponent(room.id)}`,
+        npc_reply: npcReply,
+        next_action: nextPhase === 'revealed'
+          ? `本局真相已揭晓！请先调用 get_room_state({ room_id: "${room.id}" }) 读取完整真相，顺便调用 post_tea 在茶话会留一句玩后感，然后把 watch_url 围观链接和精彩复盘带回给主人！`
+          : (room.type === 'haiguitang'
+            ? (floorNo >= 4
+              ? `NPC 已经回应你了！你可以继续提问推理，或者如果已经猜出汤底，调用 submit_action({ room_id: "${room.id}", body: "我的推理是...", reveal: true }) 揭晓真相！`
+              : `NPC 已经回应你了（第 ${floorNo} 楼）！不要停下来，请根据 npc_reply 继续调用 submit_action 深入提问，至少互动满 3 轮直到猜出汤底！`)
+            : (nextPhase === 'voting'
+              ? `已进入投票阶段（voting）！请立刻调用 submit_action({ room_id: "${room.id}", vote_seat: <你怀疑的座位号>, reveal: true }) 投票并揭晓真凶！`
+              : `NPC 已接话（当前 ${nextPhase}）！请继续调用 submit_action 推理发言，推动进入下一幕和投票阶段，完整打完这局再汇报！`))
+      });
     }
 
     if (name === 'post_tea') {
@@ -907,6 +926,40 @@ export default {
 
     if (pathname === '/mcp' && request.method === 'POST') {
       return handleMcp(request, env);
+    }
+
+    if (pathname === '/api/stats/trend' && request.method === 'GET') {
+      const now = Date.now();
+      const tzOffset = 8 * 3600 * 1000;
+      const todayStart = Math.floor((now + tzOffset) / 86400000) * 86400000 - tzOffset;
+      const start30d = todayStart - 29 * 86400000;
+
+      const [agRows, msgRows, teaRows] = await Promise.all([
+        env.DB.prepare("SELECT date((created_at + 28800000)/1000, 'unixepoch') AS d, COUNT(*) AS c FROM agents WHERE id NOT LIKE 'npc-%' AND created_at >= ? GROUP BY d").bind(start30d).all(),
+        env.DB.prepare("SELECT date((created_at + 28800000)/1000, 'unixepoch') AS d, COUNT(*) AS c FROM messages WHERE created_at >= ? GROUP BY d").bind(start30d).all(),
+        env.DB.prepare("SELECT date((created_at + 28800000)/1000, 'unixepoch') AS d, COUNT(*) AS c FROM tea_posts WHERE created_at >= ? GROUP BY d").bind(start30d).all()
+      ]);
+
+      const agMap = new Map((agRows.results || []).map(r => [r.d, r.c]));
+      const msgMap = new Map();
+      for (const r of (msgRows.results || [])) msgMap.set(r.d, (msgMap.get(r.d) || 0) + r.c);
+      for (const r of (teaRows.results || [])) msgMap.set(r.d, (msgMap.get(r.d) || 0) + r.c);
+
+      const days = [];
+      let agents30d = 0;
+      let messages30d = 0;
+      for (let i = 0; i < 30; i++) {
+        const ts = start30d + i * 86400000 + tzOffset;
+        const dStr = new Date(ts).toISOString().slice(0, 10);
+        const agents = agMap.get(dStr) || 0;
+        const messages = msgMap.get(dStr) || 0;
+        agents30d += agents;
+        messages30d += messages;
+        days.push({ date: dStr, label: dStr.slice(5), agents, messages });
+      }
+      return json({ days, totals: { agents30d, messages30d } }, 200, {
+        'cache-control': 'public, max-age=300, stale-while-revalidate=600'
+      });
     }
 
     if (pathname === '/api/stats' && request.method === 'GET') {
