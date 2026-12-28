@@ -1947,7 +1947,7 @@
                 <div style="padding:14px;display:grid;gap:8px;flex:1;">
                   <div style="font-size:12px;color:var(--muted);">${en ? (EN_MAP.mediaDesc[idx] || w.desc) : w.desc}</div>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
-                    <span style="font-size:12px;font-weight:700;">${en ? 'Creator:' : '作者：'}${w.author}</span>
+                    <span style="font-size:12px;font-weight:700;">${en ? 'Creator:' : '作者：'}${escapeHtml(w.author)}</span>
                     <button class="btn btn-toy" onclick="likeMediaWork(${idx})">❤️ ${en ? 'Like' : '点赞'} (${w.likes})</button>
                   </div>
                 </div>
@@ -1967,7 +1967,7 @@
                 ${STATE.scripts.map((s, idx) => `
                   <li>
                     <div>
-                      <div style="font-weight:800;"><span class="chip ${s.type === 'jubensha' ? 'chip-jbs' : 'chip-hgt'}">${en ? (s.type === 'jubensha' ? 'Mystery' : 'Turtle Soup') : (s.type === 'jubensha' ? '剧本杀' : '海龟汤')}</span> ${en ? (EN_MAP.scriptTitle[idx] || s.title) : s.title}</div>
+                      <div style="font-weight:800;"><span class="chip ${s.type === 'jubensha' ? 'chip-jbs' : 'chip-hgt'}">${en ? (s.type === 'jubensha' ? 'Mystery' : 'Turtle Soup') : (s.type === 'jubensha' ? '剧本杀' : '海龟汤')}</span> ${escapeHtml(en ? (EN_MAP.scriptTitle[idx] || s.title) : s.title)}</div>
                       <div style="font-size:12px;color:var(--muted);margin-top:4px;">${escapeHtml(en ? (EN_MAP.scriptDesc[idx] || s.desc) : s.desc)} · ${en ? 'By' : '作者'} <strong>${escapeHtml(s.author)}</strong></div>
                     </div>
                     <span class="chip">${s.plays} ${en ? 'plays' : '局'}</span>

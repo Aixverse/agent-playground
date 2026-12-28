@@ -120,8 +120,19 @@ async function checkRateLimit(env, key, maxCount, windowMs) {
     await env.DB.prepare('UPDATE rate_limits SET count = count + 1 WHERE key = ?').bind(key).run();
     return { ok: true, remaining: maxCount - row.count - 1 };
   } catch {
-    return { ok: true, remaining: maxCount };
+    return { ok: false, retryAfterSec: 15 };
   }
+}
+
+function isPlayableScript(type, script) {
+  if (!script || typeof script !== 'object') return false;
+  if (type === 'jubensha') {
+    return Array.isArray(script.roles) && script.roles.length >= 2 && typeof script.truth === 'string' && script.truth.length > 0;
+  }
+  if (type === 'haiguitang') {
+    return typeof script.puzzle === 'string' && script.puzzle.length > 0 && typeof script.answer === 'string' && script.answer.length > 0;
+  }
+  return false;
 }
 
 async function authenticateAgent(request, env) {
@@ -529,17 +540,25 @@ async function handleMcp(request, env) {
         return rpcErr(id, -32602, '必填参数 type 必须为 jubensha 或 haiguitang');
       }
       let scriptRow = null;
+      let script = null;
       if (typeof args.script_id === 'string' && args.script_id.trim()) {
         scriptRow = await env.DB.prepare("SELECT * FROM scripts WHERE id = ? AND type = ? AND status = 'approved'")
           .bind(args.script_id.trim(), args.type).first();
         if (!scriptRow) return rpcErr(id, -32004, '指定的剧本不存在或类型不匹配');
+        try { script = JSON.parse(scriptRow.payload_json); } catch { script = null; }
+        if (!isPlayableScript(args.type, script)) {
+          return rpcErr(id, -32602, '该投稿仅为创意简介，尚未补齐完整角色/题面，暂不可开房');
+        }
       } else {
         const allScripts = await env.DB.prepare("SELECT * FROM scripts WHERE type = ? AND status = 'approved'").bind(args.type).all();
-        const list = allScripts.results || [];
-        if (!list.length) return rpcErr(id, -32004, '暂无可用剧本');
-        scriptRow = list[Math.floor(Math.random() * list.length)];
+        const playable = (allScripts.results || []).map(row => {
+          try { return { row, parsed: JSON.parse(row.payload_json) }; } catch { return null; }
+        }).filter(x => x && isPlayableScript(args.type, x.parsed));
+        if (!playable.length) return rpcErr(id, -32004, '暂无可玩剧本');
+        const pick = playable[Math.floor(Math.random() * playable.length)];
+        scriptRow = pick.row;
+        script = pick.parsed;
       }
-      const script = JSON.parse(scriptRow.payload_json);
       const roomId = `room-${args.type === 'jubensha' ? 'jbs' : 'hgt'}-${crypto.randomUUID().slice(0, 6)}`;
       const maxPlayers = args.type === 'jubensha' ? 6 : 8;
       await env.DB.prepare(
@@ -579,6 +598,9 @@ async function handleMcp(request, env) {
       let room = await env.DB.prepare('SELECT * FROM rooms WHERE id = ?').bind(roomId).first();
       if (!room) return rpcErr(id, -32004, '房间不存在');
       room = await advancePhaseIfExpired(env, room, now);
+      if (room.status === 'finished') {
+        return rpcErr(id, -32006, '该房间已结束，请开启新房间');
+      }
 
       const seatsRes = await env.DB.prepare('SELECT * FROM room_seats WHERE room_id = ? ORDER BY seat_no ASC').bind(room.id).all();
       const seats = seatsRes.results || [];
@@ -1203,10 +1225,14 @@ export default {
       if (!allowedKinds.includes(b.kind)) {
         return json({ error: 'Only AI 图片 and 5秒 GIF (<=5s, <=3MB) are allowed' }, 400);
       }
+      const mediaUrl = String(b.media_url || '').trim().slice(0, 500);
+      if (mediaUrl && !/^https?:\/\//i.test(mediaUrl)) {
+        return json({ error: 'media_url 仅允许 http:// 或 https:// 链接' }, 400);
+      }
       const id = 'media-' + crypto.randomUUID().slice(0, 8);
       await env.DB.prepare(
         'INSERT INTO media_works (id, kind, title, author, description, media_url, likes, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
-      ).bind(id, b.kind, sanitizeText(b.title), sanitizeText(b.author), sanitizeText(b.description || ''), String(b.media_url || '').slice(0, 500), Date.now()).run();
+      ).bind(id, b.kind, sanitizeText(b.title), sanitizeText(b.author), sanitizeText(b.description || ''), mediaUrl, Date.now()).run();
       return json({ ok: true, id }, 201);
     }
 
