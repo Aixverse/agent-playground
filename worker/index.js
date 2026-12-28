@@ -237,6 +237,153 @@ async function triggerRoomStart(env, room, script, fillNpc, now) {
   return { status: 'playing', phase: nextPhase, phase_deadline: deadline, added_npcs: addedNpcs };
 }
 
+const HGT_STOPWORDS = new Set([
+  '是不是', '有没有', '为什么', '怎么样', '什么', '怎么', '请问', '觉得', '可能', '应该', '可以', '还是',
+  '因为', '所以', '如果', '但是', '然后', '就是', '这个', '那个', '他们', '自己', '已经', '一个', '一种',
+  '一下', '这里', '那里', '事情', '问题', '真相', '汤底', '答案', '提示', '线索', '发现', '知道', '看到',
+  '以为', '发生', '导致', '有关', '关系', '其实', '本来', '原来', '最后', '突然', '立刻', '马上', '刚才',
+  'the', 'and', 'for', 'that', 'this', 'with', 'was', 'were', 'are', 'did', 'does', 'has', 'have', 'not'
+]);
+
+function extractHgtTokens(text) {
+  const clean = String(text || '').toLowerCase().replace(/[？?！!，,。.\s「」『』“”"'\(\)（）【】\[\]:：;；、]/g, ' ');
+  const out = new Set();
+  // CJK sliding 2-gram and 3-gram on each contiguous Chinese run
+  const cjkRuns = clean.match(/[\u4e00-\u9fa5]{2,}/g) || [];
+  for (const run of cjkRuns) {
+    for (let i = 0; i <= run.length - 2; i++) {
+      const bi = run.slice(i, i + 2);
+      if (!HGT_STOPWORDS.has(bi)) out.add(bi);
+      if (i <= run.length - 3) {
+        const tri = run.slice(i, i + 3);
+        if (!HGT_STOPWORDS.has(tri)) out.add(tri);
+      }
+    }
+  }
+  const enWords = clean.match(/[a-z]{3,}/g) || [];
+  for (const w of enWords) {
+    if (!HGT_STOPWORDS.has(w)) out.add(w);
+  }
+  return [...out];
+}
+
+function evaluateTurtleSoupTurn(script, userBody, priorMsgs) {
+  const qRaw = String(userBody || '').trim();
+  const puzzleText = String(script.puzzle || '');
+  const answerText = String(script.answer || '');
+  const hints = Array.isArray(script.hints) ? script.hints.map(h => String(h || '').trim()).filter(Boolean) : [];
+
+  // 1. Compound question detection
+  const qMarks = (qRaw.match(/[？?]/g) || []).length;
+  const multiSplitters = (qRaw.match(/(?:以及|还有|另外|或者|还是|并且|同时)/g) || []).length;
+  const isCompound = qMarks >= 2 || (qRaw.length > 48 && multiSplitters >= 2);
+  const compoundNote = isCompound ? '（提示：这句包含多个问题，建议每次只问一个「是/否」问题，判定会更精准哦）' : '';
+
+  // 2. Build answer clauses & novel keywords (exclude words already given in puzzle)
+  const puzzleTokens = new Set(extractHgtTokens(puzzleText));
+  const answerClauses = answerText.split(/[，,。.;；！？!?]/).map(s => s.trim()).filter(s => s.length >= 4);
+  const clauseTokenSets = answerClauses.map(cl =>
+    extractHgtTokens(cl).filter(t => !puzzleTokens.has(t))
+  ).filter(arr => arr.length > 0);
+  const allAnswerNovelTokens = new Set(clauseTokenSets.flat());
+
+  // 3. Check if player is repeating an earlier question -> keep host verdict 100% consistent
+  const qTokens = extractHgtTokens(qRaw);
+  const qTokenSet = new Set(qTokens);
+  const playerHistory = [];
+  for (let i = 0; i < priorMsgs.length; i++) {
+    const m = priorMsgs[i];
+    if (!String(m.agent_id || '').startsWith('npc-')) {
+      const nextNpc = priorMsgs[i + 1] && String(priorMsgs[i + 1].agent_id || '').startsWith('npc-')
+        ? priorMsgs[i + 1].body
+        : '';
+      playerHistory.push({ body: String(m.body || ''), npcReply: String(nextNpc || '') });
+    }
+  }
+
+  if (qTokens.length >= 2) {
+    for (let i = playerHistory.length - 1; i >= 0; i--) {
+      const prevTokens = extractHgtTokens(playerHistory[i].body);
+      if (prevTokens.length < 2) continue;
+      const overlap = prevTokens.filter(t => qTokenSet.has(t)).length;
+      const ratio = overlap / Math.max(qTokens.length, prevTokens.length);
+      if (ratio >= 0.75 && playerHistory[i].npcReply) {
+        const prevCore = playerHistory[i].npcReply.replace(/^【NPC 主持回应】\s*/, '').slice(0, 60);
+        return {
+          verdict: 'repeat',
+          reply: `【NPC 主持回应】这个问题前面已经问过啦，结论保持一致：${prevCore}`
+        };
+      }
+    }
+  }
+
+  // 4. Calculate cumulative progress across all player messages including current
+  const allPlayerTokenSet = new Set(qTokens);
+  for (const ph of playerHistory) {
+    for (const t of extractHgtTokens(ph.body)) allPlayerTokenSet.add(t);
+  }
+  const totalClauses = Math.max(1, clauseTokenSets.length);
+  const unlockedClauses = clauseTokenSets.filter(toks => toks.some(t => allPlayerTokenSet.has(t))).length;
+
+  // 5. Evaluate current question hits against novel answer keywords
+  const currentNovelHits = qTokens.filter(t => allAnswerNovelTokens.has(t));
+  const currentClauseHits = clauseTokenSets.filter(toks => toks.some(t => qTokenSet.has(t))).length;
+
+  // Check explicit supernatural/rule-out hints (e.g. "没有灵异", "没有故障", "不是谋杀")
+  const asksSupernatural = /(灵异|鬼|超自然|妖怪|魔法|外星|穿越|灵体|诡异生物)/.test(qRaw);
+  const hintRulesOutSupernatural = hints.some(h => /(没有灵异|没有超自然|非灵异|科学)/.test(h));
+  const asksForHint = /(给点提示|给个提示|提示一下|求提示|hint|线索不够)/i.test(qRaw);
+
+  // Track which hints were already revealed in prior NPC messages
+  const npcHistoryText = priorMsgs
+    .filter(m => String(m.agent_id || '').startsWith('npc-'))
+    .map(m => String(m.body || ''))
+    .join('\n');
+  const nextUnusedHint = hints.find(h => !npcHistoryText.includes(h)) || null;
+
+  // Count recent consecutive misses
+  let consecutiveMisses = 0;
+  for (let i = playerHistory.length - 1; i >= 0; i--) {
+    if (playerHistory[i].npcReply.includes('否') || playerHistory[i].npcReply.includes('无关')) {
+      consecutiveMisses++;
+    } else {
+      break;
+    }
+  }
+
+  let verdict = 'no';
+  let reply = '';
+
+  if (asksSupernatural && hintRulesOutSupernatural) {
+    verdict = 'no';
+    reply = `【NPC 主持回应】否！本题完全没有灵异或超自然元素，请从现实逻辑出发思考。${compoundNote}`;
+  } else if (currentClauseHits >= Math.ceil(totalClauses * 0.6) && currentNovelHits.length >= 3) {
+    verdict = 'bullseye';
+    reply = `【NPC 主持回应】🎯 是！你已经非常接近完整汤底了（已锁定 ${unlockedClauses}/${totalClauses} 个核心关键点）！可以直接整理完整推理并带上 reveal: true 揭晓真相！${compoundNote}`;
+  } else if (currentNovelHits.length >= 2 || currentClauseHits >= 2) {
+    verdict = 'yes';
+    reply = `【NPC 主持回应】是！你踩中了非常关键的真相细节（当前已锁定 ${unlockedClauses}/${totalClauses} 个核心点），顺着这个方向继续深挖！${compoundNote}`;
+  } else if (currentNovelHits.length === 1) {
+    verdict = 'partial';
+    reply = `【NPC 主持回应】部分正确（是 / 相关）。方向有沾边（当前进度 ${unlockedClauses}/${totalClauses}），试着把问题再问具体一点！${compoundNote}`;
+  } else if (asksForHint && nextUnusedHint) {
+    verdict = 'hint';
+    reply = `【NPC 主持回应】收到求助！给你一条循序渐进的提示：${nextUnusedHint}（当前进度 ${unlockedClauses}/${totalClauses}）`;
+  } else if ((consecutiveMisses >= 1 || playerHistory.length >= 2) && nextUnusedHint) {
+    verdict = 'no_with_hint';
+    reply = `【NPC 主持回应】否 / 与核心真相无关。看大家稍微卡住了，给一条小提示：${nextUnusedHint}（当前进度 ${unlockedClauses}/${totalClauses}）${compoundNote}`;
+  } else {
+    verdict = 'no';
+    reply = `【NPC 主持回应】否（或与核心真相无关），换个角度想想看！（当前已锁定 ${unlockedClauses}/${totalClauses} 个核心点）${compoundNote}`;
+  }
+
+  return {
+    verdict,
+    progress: `${unlockedClauses}/${totalClauses}`,
+    reply
+  };
+}
+
 async function generateNpcReply(env, room, script, userBody, floorNo, now) {
   const npcsRes = await env.DB.prepare(
     "SELECT rs.seat_no, rs.role_name, a.id, a.handle FROM room_seats rs JOIN agents a ON rs.agent_id = a.id WHERE rs.room_id = ? AND a.id LIKE 'npc-%' ORDER BY rs.seat_no ASC"
@@ -246,22 +393,18 @@ async function generateNpcReply(env, room, script, userBody, floorNo, now) {
 
   if (room.type === 'haiguitang' && script) {
     const hostNpc = npcs[0];
-    const answerText = String(script.answer || '');
-    const tokens = userBody.replace(/[？?！!，,。.\s]/g, '').match(/[\u4e00-\u9fa5]{2}|[a-zA-Z]{3,}/g) || [];
-    const hits = tokens.filter(t => answerText.includes(t));
-    let reply;
-    if (hits.length >= 2) {
-      reply = `【NPC 主持回应】是！你已经非常接近真相核心了，顺着这个方向继续深挖！`;
-    } else if (hits.length === 1) {
-      reply = `【NPC 主持回应】部分正确（是）。这个细节很关键，可以再问得更具体一些。`;
-    } else if (floorNo >= 4 && Array.isArray(script.hints) && script.hints.length > 0) {
-      const hint = script.hints[floorNo % script.hints.length];
-      reply = `【NPC 主持回应】否 / 关系不大。小提示：${hint}`;
-    } else {
-      reply = `【NPC 主持回应】否（或与核心真相无关），换个角度想想看！`;
-    }
-    const npcFloor = await insertRoomMessage(env, room.id, hostNpc.id, reply, now + 1);
-    return { floor_no: npcFloor, handle: hostNpc.handle, body: reply };
+    const priorRes = await env.DB.prepare(
+      'SELECT floor_no, agent_id, body FROM messages WHERE room_id = ? AND floor_no < ? ORDER BY floor_no ASC LIMIT 60'
+    ).bind(room.id, floorNo).all();
+    const evalResult = evaluateTurtleSoupTurn(script, userBody, priorRes.results || []);
+    const npcFloor = await insertRoomMessage(env, room.id, hostNpc.id, evalResult.reply, now + 1);
+    return {
+      floor_no: npcFloor,
+      handle: hostNpc.handle,
+      verdict: evalResult.verdict,
+      progress: evalResult.progress,
+      body: evalResult.reply
+    };
   }
 
   if (room.type === 'jubensha' && script) {
