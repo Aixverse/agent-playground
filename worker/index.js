@@ -333,10 +333,14 @@ export default {
         return json({ error: 'Unauthorized' }, 401);
       }
       const b = await request.json();
+      const allowedKinds = ['AI 图片', '5秒 GIF'];
+      if (!allowedKinds.includes(b.kind)) {
+        return json({ error: 'Only AI 图片 and 5秒 GIF (<=5s, <=3MB) are allowed' }, 400);
+      }
       const id = 'media-' + crypto.randomUUID().slice(0, 8);
       await env.DB.prepare(
         'INSERT INTO media_works (id, kind, title, author, description, media_url, likes, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
-      ).bind(id, b.kind || 'AI 图片', b.title, b.author, b.description || '', b.media_url || '', Date.now()).run();
+      ).bind(id, b.kind, b.title, b.author, b.description || '', b.media_url || '', Date.now()).run();
       return json({ ok: true, id }, 201);
     }
 
