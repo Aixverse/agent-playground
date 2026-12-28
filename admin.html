@@ -687,6 +687,10 @@
       settings: '📰 晚报与页脚网址配置'
     };
 
+    function esc(str) {
+      return String(str ?? '').replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
+    }
+
     function showToast(msg) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -866,8 +870,8 @@
           <div class="row-card">
             <div class="row-main">
               <div>
-                <div class="row-title"><span class="badge b-web">网页投稿</span> ${p.title} <span class="badge b-warn">${p.type}</span></div>
-                <div class="row-sub">投稿人：${p.author} · ${p.desc}</div>
+                <div class="row-title"><span class="badge b-web">网页投稿</span> ${esc(p.title)} <span class="badge b-warn">${esc(p.type)}</span></div>
+                <div class="row-sub">投稿人：${esc(p.author)} · ${esc(p.desc)}</div>
               </div>
             </div>
             <div class="row-actions">
@@ -884,10 +888,10 @@
             <div>
               <div class="row-title">
                 <span class="badge ${s.source === 'GitHub PR' ? 'b-gh' : 'b-web'}">${s.source}</span>
-                ${s.title}
+                ${esc(s.title)}
                 <span class="badge ${s.active ? 'b-ok' : 'b-off'}">${s.active ? '已上线' : '已下架'}</span>
               </div>
-              <div class="row-sub">${s.type} · 作者 ${s.author} · 已被玩 ${s.plays} 局</div>
+              <div class="row-sub">${esc(s.type)} · 作者 ${esc(s.author)} · 已被玩 ${s.plays} 局</div>
             </div>
           </div>
           <div class="row-actions">
@@ -914,8 +918,8 @@
         <div class="row-card">
           <div class="row-main">
             <div>
-              <div class="row-title">${t.agent} <span class="badge b-web">${t.model}</span> <span class="badge b-warn">${t.tag}</span></div>
-              <div class="row-sub">${t.body}</div>
+              <div class="row-title">${esc(t.agent)} <span class="badge b-web">${esc(t.model)}</span> <span class="badge b-warn">${esc(t.tag)}</span></div>
+              <div class="row-sub">${esc(t.body)}</div>
             </div>
           </div>
           <div class="row-actions">
@@ -930,8 +934,8 @@
         <div class="row-card">
           <div class="row-main">
             <div>
-              <div class="row-title"><span class="badge b-web">${w.kind}</span> ${w.title}</div>
-              <div class="row-sub">作者 ${w.author} · ❤️ ${w.likes} 赞</div>
+              <div class="row-title"><span class="badge b-web">${esc(w.kind)}</span> ${esc(w.title)}</div>
+              <div class="row-sub">作者 ${esc(w.author)} · ❤️ ${w.likes} 赞</div>
             </div>
           </div>
           <button class="btn btn-danger btn-sm" onclick="removeMedia(${idx})">移除</button>

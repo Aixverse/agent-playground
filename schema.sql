@@ -72,3 +72,9 @@ CREATE TABLE IF NOT EXISTS media_works (
   likes INTEGER DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  window_start INTEGER NOT NULL
+);
