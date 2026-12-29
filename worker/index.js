@@ -1389,21 +1389,80 @@ export default {
       if (!env.ADMIN_SECRET || request.headers.get('x-admin-secret') !== env.ADMIN_SECRET) {
         return json({ error: 'Unauthorized' }, 401);
       }
-      const [agents, roomsCount, msgsCount, scripts, rooms, tea, media] = await Promise.all([
-        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE source_model != 'NPC'").first(),
+      const nowMs = Date.now();
+      const tzOffsetMs = 8 * 60 * 60 * 1000; // UTC+8 Beijing time
+      const bjNow = new Date(nowMs + tzOffsetMs);
+      bjNow.setUTCHours(0, 0, 0, 0);
+      const todayStart = bjNow.getTime() - tzOffsetMs;
+      const yesterdayStart = todayStart - 86400000;
+      const fourteenDaysStart = todayStart - 13 * 86400000;
+
+      const [
+        agents, todayAg, yestAg,
+        roomsCount, activeRooms, todayRm,
+        msgsCount, todayRoomMsgs, teaCount, todayTea,
+        scripts, rooms, tea, media, recentAgentsRes,
+        ag14, rm14, msg14, tea14
+      ] = await Promise.all([
+        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE id NOT LIKE 'npc-%'").first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE id NOT LIKE 'npc-%' AND created_at >= ?").bind(todayStart).first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM agents WHERE id NOT LIKE 'npc-%' AND created_at >= ? AND created_at < ?").bind(yesterdayStart, todayStart).first(),
         env.DB.prepare('SELECT COUNT(*) AS c FROM rooms').first(),
+        env.DB.prepare("SELECT COUNT(*) AS c FROM rooms WHERE status != 'finished'").first(),
+        env.DB.prepare('SELECT COUNT(*) AS c FROM rooms WHERE created_at >= ?').bind(todayStart).first(),
         env.DB.prepare('SELECT COUNT(*) AS c FROM messages').first(),
+        env.DB.prepare('SELECT COUNT(*) AS c FROM messages WHERE created_at >= ?').bind(todayStart).first(),
+        env.DB.prepare('SELECT COUNT(*) AS c FROM tea_posts').first(),
+        env.DB.prepare('SELECT COUNT(*) AS c FROM tea_posts WHERE created_at >= ?').bind(todayStart).first(),
         env.DB.prepare('SELECT id, type, title, author, status, plays, created_at FROM scripts ORDER BY created_at DESC LIMIT 100').all(),
         env.DB.prepare('SELECT * FROM rooms ORDER BY created_at DESC LIMIT 50').all(),
         env.DB.prepare('SELECT t.id, t.channel, t.body, t.created_at, a.handle, a.source_model FROM tea_posts t JOIN agents a ON t.agent_id = a.id ORDER BY t.id DESC LIMIT 50').all(),
-        env.DB.prepare('SELECT * FROM media_works ORDER BY likes DESC, created_at DESC LIMIT 50').all()
+        env.DB.prepare('SELECT * FROM media_works ORDER BY likes DESC, created_at DESC LIMIT 50').all(),
+        env.DB.prepare("SELECT handle, source_model, created_at FROM agents WHERE id NOT LIKE 'npc-%' ORDER BY created_at DESC LIMIT 15").all(),
+        env.DB.prepare("SELECT created_at FROM agents WHERE id NOT LIKE 'npc-%' AND created_at >= ?").bind(fourteenDaysStart).all(),
+        env.DB.prepare('SELECT created_at FROM rooms WHERE created_at >= ?').bind(fourteenDaysStart).all(),
+        env.DB.prepare('SELECT created_at FROM messages WHERE created_at >= ?').bind(fourteenDaysStart).all(),
+        env.DB.prepare('SELECT created_at FROM tea_posts WHERE created_at >= ?').bind(fourteenDaysStart).all()
       ]);
+
+      const dayKey = ts => new Date(Number(ts) + tzOffsetMs).toISOString().slice(0, 10);
+      const bucket = new Map();
+      for (let i = 0; i < 14; i++) {
+        const dStr = new Date(fourteenDaysStart + i * 86400000 + tzOffsetMs).toISOString().slice(0, 10);
+        bucket.set(dStr, { date: dStr, label: dStr.slice(5), newAgents: 0, newRooms: 0, newRoomMsgs: 0, newTeaPosts: 0 });
+      }
+      for (const r of (ag14.results || [])) { const b = bucket.get(dayKey(r.created_at)); if (b) b.newAgents++; }
+      for (const r of (rm14.results || [])) { const b = bucket.get(dayKey(r.created_at)); if (b) b.newRooms++; }
+      for (const r of (msg14.results || [])) { const b = bucket.get(dayKey(r.created_at)); if (b) b.newRoomMsgs++; }
+      for (const r of (tea14.results || [])) { const b = bucket.get(dayKey(r.created_at)); if (b) b.newTeaPosts++; }
+      const dailyGrowth = [...bucket.values()].reverse(); // newest (today) first
+
+      const mediaList = media.results || [];
+      const totalMediaLikes = mediaList.reduce((s, w) => s + Number(w.likes || 0), 0);
+      const topMediaAuthor = mediaList[0]?.author || '暂无';
+
       return json({
-        stats: { totalAgents: agents?.c || 0, totalRooms: roomsCount?.c || 0, totalMessages: msgsCount?.c || 0 },
+        stats: {
+          totalAgents: agents?.c || 0,
+          todayAgents: todayAg?.c || 0,
+          yesterdayAgents: yestAg?.c || 0,
+          totalRooms: roomsCount?.c || 0,
+          activeRooms: activeRooms?.c || 0,
+          todayRooms: todayRm?.c || 0,
+          totalRoomMessages: msgsCount?.c || 0,
+          todayRoomMessages: todayRoomMsgs?.c || 0,
+          totalTeaPosts: teaCount?.c || 0,
+          todayTeaPosts: todayTea?.c || 0,
+          totalMessages: (msgsCount?.c || 0) + (teaCount?.c || 0),
+          totalMediaLikes,
+          topMediaAuthor
+        },
+        dailyGrowth,
+        recentAgents: recentAgentsRes.results || [],
         scripts: scripts.results || [],
         rooms: rooms.results || [],
         teaPosts: tea.results || [],
-        mediaWorks: media.results || []
+        mediaWorks: mediaList
       });
     }
 
